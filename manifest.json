@@ -1,0 +1,11 @@
+{
+  "display_name": "Sora Context Vault",
+  "loading_order": 110,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "KiskaSora",
+  "version": "0.2.0",
+  "homePage": ""
+}
