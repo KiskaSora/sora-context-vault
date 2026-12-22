@@ -52,3 +52,25 @@
 .cv-quick#cv-overlay .cv-panel{width:min(480px,100%);height:min(670px,90dvh)}
 #cv-overlay .cv-btn i{font-size:12px}
 @media(max-width:520px){#cv-overlay .cv-panel{height:94dvh}#cv-overlay .cv-header{padding:10px}#cv-overlay .cv-tabs{padding:5px;gap:2px}#cv-overlay .cv-tab{font-size:11px;padding:6px 5px}#cv-overlay .cv-entry{padding:8px}#cv-overlay .cv-entry-head{gap:6px}#cv-overlay .cv-entry-head .cv-btn{font-size:11px;padding:5px 6px}#cv-overlay .cv-chip{min-height:32px}}
+
+/* 0.3.1 — variants, quiet accent and exact comparison */
+#cv-overlay{--cv-variant:#d4a76f}
+#cv-overlay .cv-entry.cv-has-variant{border-inline-start:2px solid var(--cv-variant)}
+#cv-overlay .cv-import-item{border-bottom:1px solid var(--cv-line)}
+#cv-overlay .cv-import-item:last-child{border-bottom:0}
+#cv-overlay .cv-import-item.cv-has-variant{border-inline-start:2px solid var(--cv-variant)}
+#cv-overlay .cv-import-item .cv-import-row{border:0}
+#cv-overlay .cv-variant-details{margin-top:6px;font-size:12px}
+#cv-overlay .cv-import-item .cv-variant-details{margin:0 10px 9px 36px}
+#cv-overlay .cv-variant-details summary{color:var(--cv-variant);cursor:pointer;line-height:1.5;overflow-wrap:anywhere}
+#cv-overlay .cv-variant-details summary small{display:inline;margin-inline-start:8px;font-size:11px}
+#cv-overlay .cv-variant-content{display:grid;gap:9px;padding:8px 0 2px}
+#cv-overlay .cv-compare-pair{border-top:1px solid var(--cv-line);padding-top:8px;display:grid;gap:5px;min-width:0}
+#cv-overlay .cv-compare-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:7px}
+#cv-overlay .cv-compare-grid>div{min-width:0}
+#cv-overlay .cv-compare-meta{font-size:12px;overflow-wrap:anywhere}
+#cv-overlay .cv-diff{font-family:inherit;font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;margin:4px 0 0;padding:8px;border:1px solid var(--cv-line);border-radius:6px;background:#0001;user-select:text}
+#cv-overlay .cv-diff mark{color:inherit;background:transparent;border-radius:2px;white-space:pre-wrap}
+#cv-overlay .cv-diff-this mark{background:#ce6d7750;box-shadow:inset 0 -1px #d08a91}
+#cv-overlay .cv-diff-other mark{background:#77ad8a50;box-shadow:inset 0 -1px #80b896}
+@media(max-width:520px){#cv-overlay .cv-compare-grid{grid-template-columns:minmax(0,1fr)}#cv-overlay .cv-diff{max-height:200px}}

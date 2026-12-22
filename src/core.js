@@ -62,3 +62,54 @@ export function validate(data){
   const gids=new Set(); const groups=data.groups.map(g=>{if(!g||typeof g.id!=='string'||gids.has(g.id)||typeof g.name!=='string'||!Array.isArray(g.entries)||g.entries.some(id=>!ids.has(id)))throw Error('Некорректный набор');gids.add(g.id);return {id:g.id,name:g.name,entries:[...new Set(g.entries)]};});
   return {version:1,entries,groups,undo:null};
 }
+
+/** Names identify potential variants, never automatic merge candidates. */
+export function variantName(x){return payload(x).name.normalize('NFC').trim().replace(/\s+/g,' ').toLowerCase();}
+export function variantIndex(records){
+ const out=new Map();
+ for(const {item,source} of records){
+  const key=variantName(item);if(!key)continue;
+  if(!out.has(key))out.set(key,new Map());
+  const group=out.get(key),sig=signature(item);
+  if(!group.has(sig))group.set(sig,{item:payload(item),sources:new Set()});
+  if(source)group.get(sig).sources.add(source);
+ }
+ return out;
+}
+export function differentVariants(index,item){
+ const group=index.get(variantName(item));if(!group)return [];
+ return [...group.entries()].filter(([sig])=>sig!==signature(item)).map(([,v])=>v);
+}
+export function differenceReasons(a,b){
+ a=payload(a);b=payload(b);const out=[];
+ if(a.name!==b.name)out.push('Название');
+ if(a.role!==b.role)out.push('Роль');
+ if(a.text!==b.text)out.push(a.text.replace(/\s/g,'')===b.text.replace(/\s/g,'')?'Пробелы / переносы':'Текст');
+ return out;
+}
+/** Exact, bounded token diff. Fallback highlights the changed middle, never alters text. */
+export function textDiff(a,b){
+ a=String(a);b=String(b);
+ if(a===b)return {before:[{text:a,changed:false}],after:[{text:b,changed:false}],coarse:false};
+ const tok=s=>s.match(/\s+|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]/gu)||[];
+ const A=tok(a),B=tok(b);let p=0,q=0;
+ while(p<A.length&&p<B.length&&A[p]===B[p])p++;
+ while(q<A.length-p&&q<B.length-p&&A[A.length-1-q]===B[B.length-1-q])q++;
+ const x=A.slice(p,A.length-q),y=B.slice(p,B.length-q),before=[],after=[];
+ const add=(arr,text,changed)=>{if(!text)return;const last=arr.at(-1);if(last&&last.changed===changed)last.text+=text;else arr.push({text,changed});};
+ const both=t=>{add(before,t,false);add(after,t,false);};
+ both(A.slice(0,p).join(''));
+ const coarse=(x.length+1)*(y.length+1)>180000||x.length+y.length>12000;
+ if(coarse){add(before,x.join(''),true);add(after,y.join(''),true);}
+ else{
+  const w=y.length+1,d=new Uint32Array((x.length+1)*w);
+  for(let i=x.length-1;i>=0;i--)for(let j=y.length-1;j>=0;j--)d[i*w+j]=x[i]===y[j]?1+d[(i+1)*w+j+1]:Math.max(d[(i+1)*w+j],d[i*w+j+1]);
+  let i=0,j=0;while(i<x.length||j<y.length){
+   if(i<x.length&&j<y.length&&x[i]===y[j]){both(x[i]);i++;j++;}
+   else if(j>=y.length||(i<x.length&&d[(i+1)*w+j]>=d[i*w+j+1]))add(before,x[i++],true);
+   else add(after,y[j++],true);
+  }
+ }
+ if(q)both(A.slice(A.length-q).join(''));
+ return {before,after,coarse};
+}
