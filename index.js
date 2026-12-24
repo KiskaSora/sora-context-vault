@@ -1,17 +1,112 @@
-import {KEY,EB,clone,uid,empty,categories,roles,isText,targets,payload,signature,managed,newEntry,findLinked,importRows,updateEntryCopies,connect,disconnect,applyGroup,validate,variantName,variantIndex,differentVariants,differenceReasons,textDiff,collectCatalog} from './src/core.js';
+import {KEY,EB,clone,uid,empty,categories,roles,isText,targets,payload,signature,managed,newEntry,findLinked,importRows,updateEntryCopies,connect,applyGroup,validate,variantName,variantIndex,differentVariants,differenceReasons,textDiff,collectCatalog} from './src/core.js';
 const ctx=()=>SillyTavern.getContext();
 const store=()=>{const c=ctx();return c.extensionSettings[KEY]??=(empty());};
 const save=()=>ctx().saveSettingsDebounced();
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const icon=n=>`<i class="fa-solid fa-${n}" aria-hidden="true"></i>`;
-const btn=(a,t,i='',extra='')=>`<button type="button" class="cv-btn ${extra}" data-a="${a}">${i?icon(i)+' ':''}${esc(t)}</button>`;
-const notice=(t,error=false)=>{if(window.toastr) window.toastr[error?'error':'success'](t,'Context Vault');else if(error) alert(t);};
-const getTargets=()=>targets(ctx());
-const getEntry=id=>store().entries.find(e=>e.id===id);
-const state={tab:'library',q:'',cat:'Все',folder:'',archive:false,detail:null,quick:false,selected:new Set(),source:'',importRows:[],fileRows:[],group:null,busy:false,target:'',connections:null,bulkMode:false,importQuery:''};
-let ov, body, previousFocus;
-let compareRegistry=new Map(), compareSeq=0;
-let scanGroups=[],scanSelection=new Set(),scanExpanded=new Set(),scanFilter='new',scanRows=[],scanView=null;
+
+import {indexBlock, locate, summarize, plan, place} from './src/placement.js';
+
+const getTargets = () => targets(ctx());
+const getEntry = id => store().entries.find(e => e.id === id);
+const currentTarget = () => getTargets().find(t => t.key === state.target);
+const selectedEntries = () => store().entries.filter(e => state.selected.has(e.id) && !e.archived);
+const nameOf = e => esc(e.name || 'Без имени');
+const lower = s => s.trim().normalize('NFC').toLowerCase().replaceAll('ё','е');
+const includes = (s,q) => lower(s).includes(lower(q));
+const checked = b => b ? 'checked' : '';
+const disabled = b => b ? 'disabled' : '';
+const btn = (action,text,style='',attrs='') =>
+    `<button type="button" class="cv-btn ${style}" data-a="${action}" ${attrs}>${esc(text)}</button>`;
+const options = (pairs,selected) => pairs.map(([v,t]) =>
+    `<option value="${esc(v)}" ${v===selected?'selected':''}>${esc(t)}</option>`).join('');
+const search = (id,label,value='') =>
+    `<input type="search" id="${id}" placeholder="${label}" aria-label="${label}" value="${esc(value)}" autocomplete="off">`;
+const emptyView = msg => `<div class="cv-empty">${msg}</div>`;
+const $ = selector => ov.querySelector(selector);
+const tabs = {library:'Библиотека', scan:'Собрать', blocks:'Блоки', more:'Ещё'};
+const state = {busy:false};
+let ov, body, foot, previousFocus, timer;
+let compareRegistry = new Map(), compareSeq = 0;
+
+function notice(message,error=false) {
+    if (!ov) return window.toastr?.[error?'error':'success'](message,'Context Vault');
+    const el = $('.cv-notice');
+    el.textContent = message;
+    el.classList.toggle('error',error);
+    el.hidden = false;
+    clearTimeout(timer);
+    timer = setTimeout(() => el.hidden = true, error ? 6000 : 3200);
+}
+function resetLibrary() {
+    Object.assign(state,{q:'', cat:'', folder:'', archive:false, bulk:false, filters:false,
+        selected:new Set(), quick:false, destination:null, recent:[]});
+}
+function go(tab) {
+    resetLibrary();
+    Object.assign(state,{catalog:[],scanIndex:null,scanRows:[],found:null,blocks:[],versions:null});
+    Object.assign(state,{tab, detail:null, group:null, picker:null, preview:false,
+        scanQuery:'', scanFilter:'new', source:'', file:null, link:false, expanded:new Set(), picked:new Set()});
+    if (tab==='scan') scan();
+}
+function open(quick=false) {
+    if (state.busy) return;
+    go('library');
+    state.quick = state.bulk = quick;
+    state.target = store().lastTarget || '';
+    if (ov) return render();
+    previousFocus = document.activeElement;
+    ov = document.createElement('div');
+    ov.id = 'cv-overlay';
+    ov.innerHTML = `<section class="cv-panel" role="dialog" aria-modal="true" aria-label="Sora Context Vault">
+        <header class="cv-header">
+          <div class="cv-brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14M7 5v7l2-1 1 1V6"/></svg>Context Vault</div>
+          <div class="cv-notice" role="status" hidden></div>
+          <div id="cv-undo"></div>${btn('close','×','cv-close','aria-label="Закрыть"')}
+        </header>
+        <nav class="cv-tabs" aria-label="Разделы"></nav>
+        <main class="cv-body"></main>
+        <footer class="cv-foot"></footer>
+    </section>`;
+    document.body.append(ov);
+    body = $('.cv-body');
+    foot = $('.cv-foot');
+    ov.addEventListener('click',click);
+    ov.addEventListener('change',change);
+    ov.addEventListener('input',input);
+    ov.addEventListener('toggle',ev => {
+        if (ev.target.matches?.('details[data-compare]') && ev.target.open) renderComparison(ev.target);
+    },true);
+    document.addEventListener('keydown',keyHandler,true);
+    render();
+    $('[data-a=close]').focus();
+}
+function close() {
+    if (state.busy || !discardEdits()) return;
+    clearTimeout(timer);
+    comparisonReset();
+    for (const key of Object.keys(state)) if (key!=='busy') delete state[key];
+    ov?.remove();
+    ov = body = foot = null;
+    document.removeEventListener('keydown',keyHandler,true);
+    previousFocus?.focus?.();
+}
+function keyHandler(ev) {
+    if (!ov) return;
+    if (ev.key==='Escape') {
+        ev.stopImmediatePropagation();
+        if (state.busy) return;
+        if (state.picker || state.detail || state.preview || state.group || state.destination) back();
+        else close();
+    }
+    if (ev.key!=='Tab') return;
+    const nodes = [...ov.querySelectorAll('button:enabled,input:enabled,select,textarea,summary')]
+        .filter(x => x.offsetParent!==null);
+    if (nodes.length && document.activeElement===nodes.at(ev.shiftKey?0:-1)) {
+        ev.preventDefault();
+        nodes.at(ev.shiftKey?-1:0).focus();
+    }
+}
+
 function base(s){return {version:1,entries:clone(s.entries),groups:clone(s.groups)};}
 async function persist(ts){const c=ctx();const seen=new Set();for(const t of ts){if(t.scoped&&!seen.has(t.charId)){if(c.characterId!==t.charId)throw Error('Активный бот изменился во время операции');seen.add(t.charId);await c.writeExtensionField(t.charId,EB,t.arr);}}save();}
 async function transact(fn, requested=[]){
@@ -24,19 +119,7 @@ async function transact(fn, requested=[]){
   }finally{state.busy=false;}
 }
 async function undo(){const s=store(),u=s.undo;if(!u)throw Error('Нет операции для отмены');if(JSON.stringify(base(s))!==JSON.stringify(u.after))throw Error('Библиотека изменилась после операции');const ts=getTargets();for(const p of u.blocks){const t=ts.find(t=>t.key===p.key);if(!t||JSON.stringify(t.block.context)!==JSON.stringify(p.after))throw Error('Блок изменён или недоступен. Отмена остановлена.');}if(!confirm('Отменить последнее изменение библиотеки и связанных блоков?'))return;await transact((s,tt)=>{s.entries=clone(u.before.entries);s.groups=clone(u.before.groups);for(const p of u.blocks)tt.find(t=>t.key===p.key).block.context=clone(p.before);},u.blocks.map(p=>p.key));store().undo=null;save();}
-function avatar(e){const url=String(e.avatar||'');return /^(https?:\/\/|data:image\/(?:png|jpeg|webp);base64,)/i.test(url)?`<img class="cv-avatar" src="${esc(url)}" alt="" referrerpolicy="no-referrer">`:`<span class="cv-avatar cv-initial">${esc(e.name.trim().slice(0,2).toUpperCase()||'∗')}</span>`;}
-function currentTarget(){const ts=getTargets();return ts.find(t=>t.key===state.target)||null;}
-function linkState(t,e){
- if(!t)return {label:'Выберите блок',action:'',style:''};
- const links=findLinked(t,e);const matches=t.block.context.filter(x=>isText(x)&&!managed(x)&&signature(x)===signature(e));
- if(links.length>1||links.some(x=>signature(x)!==signature(e))||(!links.length&&matches.length>1))return {label:'Конфликт',action:'',style:'conflict'};
- if(links.length)return links[0].disabled?{label:'Выключена',action:'Включить',style:'off'}:{label:'В блоке · включена',action:'Выключить',style:'on'};
- if(matches.length)return {label:matches[0].disabled?'Есть без связи · выключено':'Есть без связи · включено',action:matches[0].disabled?'Связать и включить':'Связать',style:'off'};
- return {label:'Не подключена',action:'Подключить',style:'new'};
-}
-function directButton(t,e,st=linkState(t,e)){return st.action&&!e.archived?`<button type="button" class="cv-btn cv-direct ${st.style}" data-a="direct" data-key="${esc(t.key)}">${icon(st.style==='on'?'check':st.style==='new'?'plus':'power-off')} ${esc(st.action)}</button>`:'';}
-function blockChip(t,e){const st=linkState(t,e);const title=esc(t.label+' · '+st.label);return '<button type="button" class="cv-chip '+st.style+'" data-a="'+(st.style==='conflict'?'connections':'direct')+'" data-key="'+esc(t.key)+'" title="'+title+'">'+(st.style==='on'?'✓ ':st.style==='conflict'?'! ':st.style==='off'?'○ ':'+ ')+esc(t.block.name||t.label)+'</button>';}
-
+function avatar(e){const url=String(e.avatar||'');return /^(https?:\/\/|data:image\/(?:png|jpeg|webp);base64,)/i.test(url)?`<img class="cv-avatar" src="${esc(url)}" alt="" referrerpolicy="no-referrer">`:`<span class="cv-avatar cv-initial">${esc(e.name.trim().slice(0,1).toUpperCase()||'∗')}</span>`;}
 function comparisonReset(){compareRegistry.clear();compareSeq=0;}
 function libraryRecords(){return store().entries.map(e=>({item:e,source:e.archived?'Архив':'Библиотека'}));}
 function sourceRecords(){return liveRows().map(r=>({item:r.item,source:r.label}));}
@@ -45,122 +128,698 @@ function variantPanel(item,index,sourceIndex=index){
  const alternatives=differentVariants(index,item);if(!alternatives.length)return '';
  const id=String(++compareSeq);compareRegistry.set(id,{item:payload(item),sources:sourcesOf(sourceIndex,item),alternatives:alternatives.map(v=>({...v,sources:new Set([...v.sources,...sourcesOf(sourceIndex,v.item)])}))});
  const reasons=[...new Set(alternatives.flatMap(v=>differenceReasons(item,v.item)))];
- return `<details class="cv-variant-details" data-compare="${id}"><summary><span>Другая версия</span><small>${esc(reasons.join(' · '))} · ${alternatives.length}</small></summary><div class="cv-variant-content"></div></details>`;
+ return `<details class="cv-variant-details" data-compare="${id}"><summary><span>Сравнить версии</span><small>${esc(reasons.join(' · '))} · ${alternatives.length}</small></summary><div class="cv-variant-content"></div></details>`;
 }
 function renderComparison(d){
  const data=compareRegistry.get(d.dataset.compare),host=d.querySelector('.cv-variant-content');if(!data||!host||host.dataset.loaded)return;
  host.dataset.loaded='1';
  const chunks=parts=>parts.map(p=>p.changed?`<mark>${esc(p.text)}</mark>`:esc(p.text)).join('');
  const sourceText=s=>esc([...s].join(' · ')||'Источник не сохранён');
- host.innerHTML=`<small>Сохранены отдельно: совпадает имя, но не все данные.</small>`+data.alternatives.map((v,i)=>{
+ host.innerHTML=`<small>Подсвечены различия между версиями.</small>`+data.alternatives.map((v,i)=>{
   const a=data.item,b=v.item,diff=textDiff(a.text,b.text),reasons=differenceReasons(a,b);
   return `<div class="cv-compare-pair"><b>Вариант ${i+1} · ${esc(reasons.join(', '))}</b><div class="cv-compare-grid"><div><small>Эта запись · ${sourceText(data.sources)}</small><div class="cv-compare-meta">${esc(a.name)} · ${esc(a.role)}</div><pre class="cv-diff cv-diff-this">${chunks(diff.before)||'—'}</pre></div><div><small>Другая запись · ${sourceText(v.sources)}</small><div class="cv-compare-meta">${esc(b.name)} · ${esc(b.role)}</div><pre class="cv-diff cv-diff-other">${chunks(diff.after)||'—'}</pre></div></div>${diff.coarse?'<small>Длинный текст: выделен изменённый участок целиком.</small>':''}</div>`;
  }).join('');
 }
-function row(e,index,sourceIndex){const ts=getTargets(),linked=ts.filter(t=>findLinked(t,e).length),on=linked.filter(t=>findLinked(t,e).some(x=>!x.disabled)).length,native=ts.filter(t=>!findLinked(t,e).length&&t.block.context.some(x=>isText(x)&&signature(x)===signature(e))).length;const alternatives=differentVariants(index,e);return `<article class="cv-entry ${alternatives.length?'cv-has-variant':''}" data-id="${esc(e.id)}"><div class="cv-entry-head">${state.bulkMode?`<input type="checkbox" data-select="${esc(e.id)}" aria-label="Выбрать ${esc(e.name)}" ${state.selected.has(e.id)?'checked':''}>`:''}${avatar(e)}<button class="cv-name" data-a="detail"><b>${esc(e.name||'Без имени')}</b><small>${esc(e.folder||e.category)}</small></button>${e.archived?btn('archive-entry','Вернуть'):btn('connections','Блоки')}</div>${e.archived?'':`<div class="cv-entry-status"><span>В библиотеке</span><span>${linked.length?'Связано: '+linked.length+' · Вкл.: '+on:'Не связано'}${native?' · Есть без связи: '+native:''}</span>${alternatives.length?btn('compare-entry','Версии ('+(alternatives.length+1)+')'):''}</div>`}</article>`;}
-function filtered(){return store().entries.filter(e=>!!e.archived===state.archive&&(state.cat==='Все'||e.category===state.cat)&&(!state.folder||e.folder===state.folder)&&`${e.name} ${e.folder} ${e.text}`.toLowerCase().includes(state.q.toLowerCase()));}
-function render(){if(!ov)return;const s=store(),ts=getTargets();ov.classList.toggle('cv-compact',!!s.compact);ov.classList.toggle('cv-quick',state.quick);ov.querySelector('.cv-tabs').hidden=state.quick;ov.querySelector('.cv-tabs').innerHTML=[['library','Библиотека'],['blocks','Блоки'],['groups','Наборы'],['import','Собрать'],['settings','Настройки']].map(([id,t])=>`<button class="cv-tab ${state.tab===id?'active':''}" data-a="tab:${id}">${t}</button>`).join('');
- ov.querySelector('.cv-status').textContent=`${s.entries.filter(e=>!e.archived).length} записей · ${ts.length} блоков`;
- if(state.quick){renderQuick();return;}
- if(state.connections){renderConnections();return;}if(state.detail){renderDetail();return;}
- if(state.tab==='import'){renderImport();return;}if(state.tab==='groups'){renderGroups();return;}if(state.tab==='blocks'){renderBlocks();return;}if(state.tab==='settings'){renderSettings();return;}
- const folders=[...new Set(s.entries.map(e=>e.folder).filter(Boolean))].sort();
- body.innerHTML=`<div class="cv-library-intro"><div><b>Мои внешности</b><small>Сначала сохрани персонажей, потом подключай к блокам.</small></div>${btn('collect-start','Собрать из блоков','','primary')}</div><div class="cv-tools"><input class="cv-search" placeholder="Поиск персонажа" value="${esc(state.q)}" aria-label="Поиск">${btn('new','+ Создать')}</div><div class="cv-category-tabs">${['Все',...categories].map(c=>`<button class="cv-chip ${c===state.cat?'active':''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}</div><div class="cv-tools cv-secondary-tools"><select id="cv-folder" aria-label="Папка"><option value="">Все папки</option>${folders.map(f=>`<option ${f===state.folder?'selected':''}>${esc(f)}</option>`).join('')}</select>${btn('archive',state.archive?'Библиотека':'Архив')}${btn('bulk-mode',state.bulkMode?'Готово':'Выбрать')}</div>${state.bulkMode?`<div class="cv-actions">${btn('bulk','Подключения','','primary')}${btn('group-new','В набор')}${btn('select-all','Все')}${btn('select-none','Снять')}</div>`:''}<div class="cv-card-list" id="cv-list"></div>`;
- renderList();body.querySelector('.cv-search').oninput=e=>{state.q=e.target.value;renderList();};body.querySelector('#cv-folder').onchange=e=>{state.folder=e.target.value;renderList();};}
-function renderBlocks(){const ts=getTargets();if(!ts.some(t=>t.key===state.target))state.target=ts[0]?.key||'';const t=currentTarget();body.innerHTML=`<select id="cv-block-picker" aria-label="Внешний блок">${ts.map(t=>`<option value="${esc(t.key)}" ${t.key===state.target?'selected':''}>${esc(t.label)}</option>`).join('')}</select>`+(t?`<div class="cv-tools">${btn('block-add','+ Контексты','','primary')}${btn('block-preview','Предпросмотр')}${btn('scan','Обновить')}</div><div class="cv-list">${t.block.context.map(x=>{if(!isText(x))return '';const e=managed(x)?getEntry(x.cv_entry):null;return `<div class="cv-row" ${e?'data-id="'+esc(e.id)+'"':''}><div class="cv-name"><b>${esc(x.name||'Без имени')}</b><small>${esc(x.role||'user')} · ${e?'Vault':'ExtBlocks'} · ${x.disabled?'выкл.':'вкл.'}</small></div>${e&&!e.archived?blockChip(t,e)+`<button class="cv-btn" data-a="direct-remove" data-key="${esc(t.key)}">Убрать</button>`:''}</div>`;}).join('')||'<div class="cv-empty">Нет контекстов</div>'}</div>`:'<div class="cv-empty">Блоки не найдены</div>');body.querySelector('#cv-block-picker').onchange=e=>{state.target=e.target.value;store().lastTarget=state.target;save();render();};}
-function renderQuick(){const es=store().entries.filter(e=>!e.archived&&['Персонажи','Формы'].includes(e.category));body.innerHTML=`<div class="cv-tools"><b>Персонажи</b>${btn('quick-library','Библиотека')}</div><input id="cv-quick-search" placeholder="Поиск" aria-label="Поиск персонажей"><div class="cv-list">${es.map(e=>`<label class="cv-target" data-quick-search="${esc(e.name.toLowerCase())}"><input type="checkbox" data-fast="${esc(e.id)}">${avatar(e)}<span>${esc(e.name)}</span></label>`).join('')||'<div class="cv-empty">Библиотека пуста</div>'}</div><b>Блоки</b><div class="cv-targets">${targetChecks(getTargets())}</div><label class="cv-target"><input type="checkbox" id="cv-quick-replace">Отключить остальных персонажей в выбранных блоках</label>${btn('quick-apply','Применить','','primary')}`;body.querySelector('#cv-quick-search').oninput=e=>{const q=e.target.value.toLowerCase();body.querySelectorAll('[data-quick-search]').forEach(x=>x.hidden=!x.dataset.quickSearch.includes(q));};}
-function renderSettings(){const s=store();body.innerHTML=`<div class="cv-settings-card"><b>ExtBlocks</b><small>${getTargets().length} доступных блоков</small>${btn('scan','Перечитать блоки')}</div><div class="cv-settings-card"><b>Интерфейс</b><label class="cv-target"><input type="checkbox" id="cv-compact-setting" ${s.compact?'checked':''}>Компактные карточки</label></div><div class="cv-settings-card"><b>Данные</b><div class="cv-actions">${btn('export','Экспорт JSON')}${btn('library-file','Импорт JSON')}${btn('undo','Отменить действие')}</div></div><div class="cv-settings-card"><b>Синхронизация</b><small>При сохранении оригинала. Конфликты не перезаписываются.</small></div>`;body.querySelector('#cv-compact-setting').onchange=e=>{s.compact=e.target.checked;save();render();};}
-function renderList(){const l=body.querySelector('#cv-list');if(l){comparisonReset();const records=libraryRecords(),index=variantIndex(records),sources=variantIndex([...records,...sourceRecords()]);l.innerHTML=filtered().map(e=>row(e,index,sources)).join('')||`<div class="cv-empty">${state.archive?'Архив пуст.':store().entries.length?'Ничего не найдено.':'Здесь будут ваши внешности.<br>Для начала перенесите их из ExtBlocks.'}${!state.archive&&!store().entries.length?`<div class="cv-empty-actions">${btn('collect-start','Собрать из блоков','','primary')}${btn('new','Создать вручную','plus')}</div>`:''}</div>`;}}
-function renderConnections(){const e=getEntry(state.connections);if(!e){state.connections=null;render();return;}const ts=getTargets();const rows=ts.map(t=>({t,st:linkState(t,e),linked:findLinked(t,e).length>0}));const sections=[['Связанные блоки',rows.filter(x=>x.linked)],['Уже есть такая внешность',rows.filter(x=>!x.linked&&x.st.style==='off')],['Нет этой внешности',rows.filter(x=>!x.linked&&x.st.style==='new')],['Требуют проверки',rows.filter(x=>!x.linked&&x.st.style==='conflict')]];body.innerHTML=`<div class="cv-tools">${btn('back-connections','Назад')}</div><div class="cv-edit-head">${avatar(e)}<div><b>${esc(e.name)}</b><small>Подключение внешности</small></div></div><small>Включено — используется. Выключено — хранится в блоке, но не используется. Связано — обновляется из библиотеки.</small><input id="cv-con-search" placeholder="Найти блок" aria-label="Найти блок">${sections.filter(([,list])=>list.length).map(([title,list])=>`<details class="cv-con-section" ${title==='Связанные блоки'||title==='Уже есть такая внешность'?'open':''}><summary>${title} · ${list.length}</summary><div class="cv-list" data-id="${esc(e.id)}">${list.map(({t,st,linked})=>`<div class="cv-row cv-connect-row" data-con-search="${esc(t.label.toLowerCase())}"><div class="cv-name"><b>${esc(t.label)}</b><small class="cv-link-state ${st.style}">${esc(st.label)}</small></div><div class="cv-person-actions">${directButton(t,e,st)}${linked&&st.style!=='conflict'?`<button type="button" class="cv-btn cv-text-button" data-a="direct-remove" data-key="${esc(t.key)}">Убрать</button>`:''}${st.style==='conflict'&&linked?`<button type="button" class="cv-btn" data-a="direct-repair" data-key="${esc(t.key)}">Исправить</button>`:''}</div></div>`).join('')}</div></details>`).join('')||'<div class="cv-empty">Нет доступных блоков.</div>'}`;body.querySelector('#cv-con-search').oninput=ev=>{const q=ev.target.value.toLowerCase();body.querySelectorAll('[data-con-search]').forEach(x=>{x.hidden=!x.dataset.conSearch.includes(q);if(q&&!x.hidden)x.closest('details').open=true;});};}
-function targetChecks(ts,e=null){return (ts.length?`<div class="cv-tools cv-target-tools">${btn('targets-all','Все','check-double')}${btn('targets-none','Снять','xmark')}</div>`:'')+ (ts.map(t=>{const links=e?findLinked(t,e):[];const x=links[0];const conflict=x&&signature(x)!==signature(e);return `<label class="cv-target"><input type="checkbox" data-target="${esc(t.key)}" ${e&&x||!e&&t.key===state.target?'checked':''}><span>${esc(t.label)}</span><small>${conflict?'Конфликт':x?(x.disabled?'Выкл.':'Вкл.'):'—'}</small></label>`;}).join('')||'<p class="cv-muted">Нет доступных блоков.</p>');}
-function chosen(){return [...body.querySelectorAll('[data-target]:checked')].map(x=>x.dataset.target);}
-function renderDetail(){const e=getEntry(state.detail)||state.draft;if(!e){state.detail=null;render();return;}const exists=!!getEntry(e.id);body.innerHTML=`<div class="cv-tools">${btn('back','Назад','arrow-left')}<strong>${exists?'Редактирование':'Новая запись'}</strong></div><div class="cv-edit-head">${avatar(e)}<label>Название<input id="cv-name" value="${esc(e.name)}"></label></div><div class="cv-fields"><label>Категория<select id="cv-category">${categories.map(c=>`<option ${e.category===c?'selected':''}>${esc(c)}</option>`).join('')}</select></label><label>Папка<input id="cv-folder-edit" value="${esc(e.folder)}" placeholder="Например, JJK"></label><label>Роль<select id="cv-role">${[...new Set([...roles,e.role])].map(r=>`<option ${r===e.role?'selected':''}>${esc(r)}</option>`).join('')}</select></label></div><label>Аватар (URL или локальный файл)<input id="cv-avatar-url" value="${esc(e.avatar.startsWith('data:')?'':e.avatar)}" placeholder="https://…"><input id="cv-avatar-file" type="file" accept="image/png,image/jpeg,image/webp"></label><label>Текст контекста<textarea id="cv-text" rows="9" spellcheck="false">${esc(e.text)}</textarea></label><div class="cv-actions">${btn('save-entry','Сохранить','check','primary')}${btn('copy','Копировать','copy')}${exists?btn('archive-entry',e.archived?'Из архива':'В архив','box-archive'):''}</div>${exists?`<div class="cv-actions" data-id="${esc(e.id)}">${btn('connections','Управлять подключениями','layer-group')}</div>`:''}`;}
 function liveRows(){return getTargets().flatMap(t=>t.block.context.map((item,i)=>({item,i,key:t.key,label:t.label})).filter(r=>isText(r.item)));}
-function scanKey(g,v){return JSON.stringify([g.key,signature(v.item)]);}
-function scanRebuild(){
- scanRows=(state.fileRows.length?state.fileRows:liveRows().filter(r=>!state.source||r.key===state.source));
- scanGroups=collectCatalog(scanRows,store().entries);scanSelection.clear();scanExpanded.clear();scanView=null;
-}
-function visibleGroups(){const q=state.importQuery.trim().toLowerCase();return scanGroups.filter(g=>(!q||g.name.toLowerCase().includes(q)||g.variants.some(v=>v.item.text.toLowerCase().includes(q)))&&(scanFilter==='all'||(scanFilter==='new'&&g.variants.some(v=>!v.saved))||(scanFilter==='variants'&&(g.variants.length>1||g.hasSaved&&g.variants.some(v=>!v.saved)))));}
-function scanStats(){const host=body.querySelector('#cv-scan-count');if(host)host.textContent='Выбрано: '+scanSelection.size;const saveBtn=body.querySelector('[data-a="scan-save"]');if(saveBtn)saveBtn.disabled=!scanSelection.size;}
-function renderScanList(){const host=body.querySelector('#cv-scan-list');if(!host)return;host.innerHTML=visibleGroups().map(g=>{const i=scanGroups.indexOf(g),different=g.variants.length>1||g.hasSaved&&g.variants.some(v=>!v.saved),single=!different&&g.variants.length===1,v=g.variants[0],k=scanKey(g,v);return `<div class="cv-scan-person ${different?'cv-has-variant':''}"><div class="cv-scan-head">${single&&!v.saved?`<input type="checkbox" data-scan-variant="${i}:0" aria-label="Сохранить ${esc(g.name)}" ${scanSelection.has(k)?'checked':''}>`:''}<div class="cv-name"><b>${esc(g.name||'Без имени')}</b><small>${different?'Разные версии · '+g.variants.length+' в источниках':v.saved?'Уже в библиотеке':'Найдено в '+v.sources.size+' блоках'}</small></div>${different?`<button class="cv-btn cv-variant-action" data-a="scan-expand" data-scan-group="${i}">${scanExpanded.has(i)?'Свернуть':'Выбрать'}</button>`:v.saved?'<span class="cv-saved">Сохранено</span>':`<button class="cv-btn" data-a="scan-text" data-scan-group="${i}" data-scan-v="0">Текст</button>`}</div>${different&&scanExpanded.has(i)?`<div class="cv-scan-variants"><small>Выбери основную внешность или сохрани несколько отдельно.</small>${g.variants.map((v,j)=>`<div class="cv-scan-version">${v.saved?'':`<input type="checkbox" data-scan-variant="${i}:${j}" aria-label="Версия ${j+1}" ${scanSelection.has(scanKey(g,v))?'checked':''}>`}<div class="cv-name"><b>Версия ${j+1}${v.saved?' · сохранена':''}</b><small>${v.sources.size} блоков · ${esc(v.item.role)}</small><small class="cv-source-preview">${esc([...new Set(v.rows.map(r=>r.label))].slice(0,3).join(', '))}${v.sources.size>3?'…':''}</small></div><button class="cv-btn" data-a="scan-text" data-scan-group="${i}" data-scan-v="${j}">Смотреть</button></div>`).join('')}</div>`:''}</div>`;}).join('')||'<div class="cv-empty">Ничего не найдено</div>';scanStats();}
-function renderImport(){if(scanView===null&&!scanGroups.length)scanRebuild();const ts=getTargets(),missing=scanGroups.filter(g=>g.variants.some(v=>!v.saved)).length,variants=scanGroups.filter(g=>g.variants.length>1||g.hasSaved&&g.variants.some(v=>!v.saved)).length;body.innerHTML=`<div class="cv-collect-heading"><b>Собрать внешности</b><small>Ищет текстовые записи во всех доступных блоках. Сохранение не меняет сами блоки.</small></div><div class="cv-tools"><select id="cv-source" aria-label="Источник"><option value="">Все блоки · ${ts.length}</option>${ts.map(t=>`<option value="${esc(t.key)}" ${state.source===t.key?'selected':''}>${esc(t.label)}</option>`).join('')}</select>${btn('scan-refresh','Обновить')}${btn('file','JSON')}${state.fileRows.length?btn('clear-file','Сбросить'):''}</div>${state.fileRows.length?'<small>Источник: файл JSON</small>':''}<div class="cv-scan-summary">${scanGroups.length} имён · ${missing} новых / неполных · ${variants} с различиями</div><input id="cv-import-search" placeholder="Найти Соралисию, Софию…" value="${esc(state.importQuery)}" aria-label="Поиск"><div class="cv-category-tabs">${[['new','Новые'],['all','Все'],['variants','Разные версии']].map(([id,t])=>`<button class="cv-chip ${scanFilter===id?'active':''}" data-a="scan-filter" data-filter="${id}">${t}</button>`).join('')}</div><div class="cv-tools">${btn('scan-select-simple','Выбрать без различий')}${btn('scan-clear','Снять выбор')}</div><div id="cv-scan-list" class="cv-card-list"></div><div class="cv-import-footer"><small id="cv-scan-count"></small><div class="cv-actions">${btn('scan-save','Сохранить в библиотеку','','primary')}${!state.fileRows.length?btn('scan-link','Сохранить и связать'):''}</div></div>`;body.querySelector('#cv-source').onchange=e=>{state.source=e.target.value;state.fileRows=[];scanRebuild();render();};body.querySelector('#cv-import-search').oninput=e=>{state.importQuery=e.target.value;renderScanList();};renderScanList();}
-function filterImport(){renderScanList();}
-function importCount(){scanStats();}
-function renderScanText(i,j){const g=scanGroups[i],v=g?.variants[j];if(!v)return;comparisonReset();const index=variantIndex([...libraryRecords(),...scanRows.map(r=>({item:r.item,source:r.label}))]);body.innerHTML=`<div class="cv-tools">${btn('back','Назад')}<b>${esc(g.name||'Без имени')}</b></div><small>${esc(v.item.role)} · ${v.sources.size} блоков</small><details><summary>Источники</summary><small>${esc([...new Set(v.rows.map(r=>r.label))].join(' · '))}</small></details><pre class="cv-full-text cv-scan-full">${esc(v.item.text)}</pre>${variantPanel(v.item,index)}${v.saved?'<small>Уже в библиотеке</small>':`<label class="cv-target"><input type="checkbox" data-scan-variant="${i}:${j}" ${scanSelection.has(scanKey(g,v))?'checked':''}>Сохранить эту версию</label>`}`;}
-
-function renderGroups(){const s=store();const g=s.groups.find(g=>g.id===state.group);if(g){body.innerHTML=`<div class="cv-tools">${btn('group-back','Назад','arrow-left')}<b>${esc(g.name)}</b></div><label>Название<input id="cv-group-name" value="${esc(g.name)}"></label><div class="cv-list">${s.entries.filter(e=>!e.archived).map(e=>`<label class="cv-target"><input type="checkbox" data-member="${esc(e.id)}" ${g.entries.includes(e.id)?'checked':''}>${avatar(e)}<span>${esc(e.name)}</span></label>`).join('')}</div>${btn('group-save','Сохранить набор','check','primary')}<h3>Применить к блокам</h3><div class="cv-targets">${targetChecks(getTargets())}</div><div class="cv-actions">${btn('group-apply','Применить набор','play','primary')}${btn('group-delete','Удалить набор','trash')}</div><small class="cv-muted">Применение включает участников набора и выключает остальные записи Vault только в выбранных блоках. Обычные записи ExtBlocks не затрагиваются.</small>`;return;}body.innerHTML=`<div class="cv-tools">${btn('group-new','Создать набор','folder-plus','primary')}</div><div class="cv-list">${s.groups.map(g=>`<div class="cv-row" data-group="${esc(g.id)}">${icon('folder-heart')}<button class="cv-name" data-a="group-open"><b>${esc(g.name)}</b><small>${g.entries.length} записей</small></button>${btn('group-open','Открыть','chevron-right')}</div>`).join('')||'<div class="cv-empty">Создайте набор для каждой ролевой.</div>'}</div>`;}
-function open(quick=false){if(ov){state.quick=quick;state.detail=null;state.connections=null;render();return;}previousFocus=document.activeElement;state.quick=quick;scanGroups=[];scanSelection.clear();scanExpanded.clear();state.tab='library';state.detail=null;state.group=null;state.connections=null;state.bulkMode=false;state.selected.clear();state.target=store().lastTarget||state.target;state.archive=false;state.cat='Все';state.q='';state.folder='';ov=document.createElement('div');ov.id='cv-overlay';ov.innerHTML=`<section class="cv-panel" role="dialog" aria-modal="true" aria-label="Sora Context Vault"><header class="cv-header"><div class="cv-brand">${icon('book-bookmark')}<div><b>Sora Context Vault</b><small class="cv-status"></small></div></div><div class="cv-header-actions">${btn('close','Закрыть','xmark')}</div></header><nav class="cv-tabs"></nav><main class="cv-body"></main></section>`;document.body.append(ov);body=ov.querySelector('.cv-body');for(const [a,t] of [['close','Закрыть']]){const b=ov.querySelector(`[data-a=${a}]`);b.title=t;b.setAttribute('aria-label',t);}ov.addEventListener('click',click);ov.addEventListener('toggle',ev=>{if(ev.target.matches?.('details[data-compare]')&&ev.target.open)renderComparison(ev.target);},true);ov.addEventListener('change',e=>{if(e.target.matches('[data-scan-variant]')){const [i,j]=e.target.dataset.scanVariant.split(':').map(Number),g=scanGroups[i],v=g?.variants[j];if(v){const k=scanKey(g,v);e.target.checked?scanSelection.add(k):scanSelection.delete(k);scanStats();}}if(e.target.matches('[data-import]'))importCount();if(e.target.matches('[data-select]')){const id=e.target.dataset.select;e.target.checked?state.selected.add(id):state.selected.delete(id);}});document.addEventListener('keydown',keyHandler,true);render();ov.querySelector('[data-a=close]').focus();}
-function close(){if(state.busy)return;ov?.remove();ov=null;body=null;document.removeEventListener('keydown',keyHandler,true);previousFocus?.focus?.();}
-function keyHandler(e){if(!ov)return;if(e.key==='Escape'){e.stopImmediatePropagation();close();}if(e.key==='Tab'){const nodes=[...ov.querySelectorAll('button:not(:disabled),input:not(:disabled),select,textarea')].filter(x=>x.offsetParent!==null);if(nodes.length&&((e.shiftKey&&document.activeElement===nodes[0])||(!e.shiftKey&&document.activeElement===nodes.at(-1)))){e.preventDefault();(e.shiftKey?nodes.at(-1):nodes[0]).focus();}}}
 function chooseFile(accept){return new Promise(resolve=>{const f=document.createElement('input');f.type='file';f.accept=accept;f.onchange=()=>resolve(f.files[0]||null);f.oncancel=()=>resolve(null);f.click();});}
 function download(o,name){const url=URL.createObjectURL(new Blob([JSON.stringify(o,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}
 async function readAvatar(e){const url=body.querySelector('#cv-avatar-url').value.trim(),f=body.querySelector('#cv-avatar-file').files[0];if(f){if(f.size>350000||!['image/png','image/jpeg','image/webp'].includes(f.type))throw Error('Аватар: PNG/JPEG/WebP до 350 КБ');return await new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=no;r.readAsDataURL(f);});}if(url&&!/^https?:\/\//i.test(url))throw Error('Аватар: нужен HTTP(S) URL');return url|| (e.avatar.startsWith('data:')?e.avatar:'');}
-function selectedEntries(){return store().entries.filter(e=>state.selected.has(e.id)&&!e.archived);}
-async function click(ev){if(ev.target===ov){close();return;}const b=ev.target.closest('[data-a],[data-cat]');if(!b||state.busy)return;const a=b.dataset.a;const id=b.closest('[data-id]')?.dataset.id;const e=getEntry(id||state.detail);const s=store();try{
- if(b.dataset.cat){state.cat=b.dataset.cat;render();return;}
- if(a?.startsWith('tab:')){state.tab=a.slice(4);if(state.tab==='import'){state.source='';state.fileRows=[];state.importQuery='';scanFilter='new';scanRebuild();}state.detail=null;state.connections=null;state.group=null;state.bulkMode=false;state.selected.clear();render();return;}
- switch(a){
- case 'close':close();return;
- case 'scan':render();return;
- case 'collect-start':state.tab='import';state.detail=null;state.connections=null;state.source='';state.fileRows=[];state.importQuery='';scanFilter='new';scanRebuild();render();return;
- case 'scan-refresh':scanRebuild();render();return;
- case 'scan-filter':scanFilter=b.dataset.filter;render();return;
- case 'scan-expand':{const i=Number(b.dataset.scanGroup);scanExpanded.has(i)?scanExpanded.delete(i):scanExpanded.add(i);renderScanList();return;}
- case 'scan-text':renderScanText(Number(b.dataset.scanGroup),Number(b.dataset.scanV));return;
- case 'scan-select-simple':for(const g of visibleGroups()){if(g.variants.length===1&&!g.hasSaved&&!g.variants[0].saved)scanSelection.add(scanKey(g,g.variants[0]));}renderScanList();return;
- case 'scan-clear':scanSelection.clear();renderScanList();return;
- case 'scan-save':case 'scan-link':{
-  const vs=scanGroups.flatMap(g=>g.variants.filter(v=>scanSelection.has(scanKey(g,v))&&!v.saved));if(!vs.length)throw Error('Выбери внешности для сохранения');
-  const live=a==='scan-link';if(live&&state.fileRows.length)throw Error('Файл можно только копировать');
-  const rows=vs.flatMap(v=>live?v.rows.filter(r=>!managed(r.item)):v.rows.slice(0,1));
-  const keys=live?[...new Set(rows.map(r=>r.key))]:[];
-  await transact((s,ts)=>{
-   if(live)for(const r of rows){const t=ts.find(t=>t.key===r.key);if(t?.block.context[r.i]!==r.item||managed(r.item))throw Error('Блок изменился. Обнови список.');}
-   for(const v of vs){const e=importRows(s,[{item:{...v.item,type:'text'}}])[0].entry;if(live)for(const r of v.rows.filter(r=>!managed(r.item))){const t=ts.find(t=>t.key===r.key);if(!findLinked(t,e).length)r.item.cv_entry=e.id;}}
-  },keys);
-  notice('Сохранено внешностей: '+vs.length);scanRebuild();state.tab='library';state.archive=false;state.q='';state.cat='Все';state.folder='';break;}
- case 'compare-entry':{if(!e)throw Error('Запись не найдена');comparisonReset();const records=libraryRecords(),index=variantIndex(records),sources=variantIndex([...records,...sourceRecords()]);body.innerHTML=`<div class="cv-tools">${btn('back','Назад')}<b>${esc(e.name)}</b></div>${variantPanel(e,index,sources)}`;const d=body.querySelector('details[data-compare]');if(d){d.open=true;renderComparison(d);}return;}
 
- case 'quick-library':state.quick=false;state.tab='library';break;
- case 'quick-apply':{const keys=chosen(),ids=[...body.querySelectorAll('[data-fast]:checked')].map(x=>x.dataset.fast),replace=body.querySelector('#cv-quick-replace').checked;if(!keys.length||!ids.length)throw Error('Выберите персонажей и блоки');await transact((s,ts)=>{for(const t of ts){if(replace)for(const x of t.block.context){const e=managed(x)&&getEntry(x.cv_entry);if(e&&['Персонажи','Формы'].includes(e.category)&&!ids.includes(e.id)){if(signature(x)!==signature(e))throw Error('Конфликт: '+t.label+' / '+e.name);x.disabled=true;}}for(const id of ids)connect(t,getEntry(id),true);}},keys);notice('Контексты подключены');close();return;}
- case 'block-add':{const t=currentTarget();if(!t)throw Error('Блок недоступен');body.innerHTML=`<div class="cv-tools">${btn('back','Назад')}<b>${esc(t.label)}</b></div><div class="cv-list">${s.entries.filter(e=>!e.archived).map(e=>`<label class="cv-target"><input type="checkbox" data-add-entry="${esc(e.id)}" ${findLinked(t,e).some(x=>!x.disabled)?'checked':''}>${avatar(e)}<span>${esc(e.name)}</span></label>`).join('')}</div>${btn('block-add-save','Подключить выбранные','','primary')}`;return;}
- case 'block-add-save':{const t=currentTarget(),ids=[...body.querySelectorAll('[data-add-entry]:checked')].map(x=>x.dataset.addEntry);if(!t||!ids.length)throw Error('Выберите контексты');await transact((s,ts)=>{for(const id of ids)connect(ts[0],getEntry(id),true);},[t.key]);notice('Подключено');break;}
- case 'block-preview':{const t=currentTarget();if(!t)throw Error('Блок недоступен');body.innerHTML=`<div class="cv-tools">${btn('back','Назад')}<b>${esc(t.label)}</b></div><small>Включённые текстовые записи · не полный API-запрос</small>${t.block.context.filter(x=>isText(x)&&!x.disabled).map(x=>`<div class="cv-settings-card"><b>${esc(x.name||'Без имени')}</b><small>${esc(x.role||'user')}</small><pre class="cv-full-text">${esc(x.text)}</pre></div>`).join('')||'<div class="cv-empty">Нет включённых записей</div>'}`;return;}
- case 'data-menu':{state.detail=null;state.connections=null;body.innerHTML=`<div class="cv-tools">${btn('back','Назад','arrow-left')}<b>Управление данными</b></div><div class="cv-data-actions">${btn('undo','Отменить последнее изменение','rotate-left')}${btn('export','Скачать резервную копию','download')}${btn('library-file','Восстановить из файла','upload')}</div><small>Резервная копия содержит библиотеку и наборы. Подключения хранятся в настройках ExtBlocks.</small>`;return;}
- case 'archive':state.archive=!state.archive;render();return;
- case 'detail':state.detail=id;state.connections=null;render();return;
- case 'connections':state.connections=e.id;state.detail=null;render();return;
- case 'back-connections':state.connections=null;render();return;
- case 'bulk-mode':state.bulkMode=!state.bulkMode;state.selected.clear();render();return;
- case 'direct':case 'direct-remove':case 'direct-repair':{const t=getTargets().find(t=>t.key===b.dataset.key);if(!t||!e)throw Error('Блок или запись недоступны');if(e.archived)throw Error('Запись в архиве');const st=linkState(t,e);if(a==='direct'&&!st.action)throw Error('Сначала разрешите конфликт');if(a==='direct-remove'&&!confirm('Убрать '+e.name+' из '+t.label+'? Оригинал останется в библиотеке.'))return;if(a==='direct-repair'&&!confirm('Заменить изменённую копию оригиналом Vault в '+t.label+'?'))return;await transact((s,tt)=>{const target=tt[0];if(a==='direct')connect(target,e,st.style!=='on');else if(a==='direct-remove')disconnect(target,e);else{const links=findLinked(target,e);if(links.length!==1)throw Error('Неоднозначные копии: исправьте дубликаты в ExtBlocks');Object.assign(links[0],payload(e));}},[t.key]);notice(a==='direct-remove'?'Убрано из блока':a==='direct-repair'?'Копия обновлена':st.style==='on'?'Выключено в блоке':'Подключено к блоку');render();return;}
- case 'back':state.detail=null;state.draft=null;render();return;
- case 'new':state.draft=newEntry({name:'',role:'user',text:''});state.detail=state.draft.id;render();return;
- case 'save-entry':{const old=e||state.draft;const next={...old,name:body.querySelector('#cv-name').value.trim(),category:body.querySelector('#cv-category').value,folder:body.querySelector('#cv-folder-edit').value.trim(),role:body.querySelector('#cv-role').value,text:body.querySelector('#cv-text').value,avatar:await readAvatar(old)};if(!next.name||!next.text.trim())throw Error('Заполните название и текст');const ts=getTargets().filter(t=>e&&findLinked(t,e).length);await transact((s,tt)=>{if(e){updateEntryCopies(tt,e,next);s.entries[s.entries.findIndex(x=>x.id===e.id)]=next;}else s.entries.push(next);},ts.map(t=>t.key));state.draft=null;state.detail=null;state.tab='library';notice('Запись сохранена');break;}
- case 'copy':{const txt=body.querySelector('#cv-text').value;await navigator.clipboard.writeText(txt);notice('Скопировано');return;}
- case 'attach':case 'disable':case 'detach':case 'repair':{const keys=chosen();if(!keys.length)throw Error('Выберите блоки');if(a==='attach'&&e.archived)throw Error('Сначала верните запись из архива');if(a==='detach'&&!confirm('Удалить связанные копии из выбранных блоков? Оригинал останется в библиотеке.'))return;if(a==='repair'&&!confirm('Заменить текст, имя и роль связанных копий оригиналом из библиотеки?'))return;await transact((s,tt)=>{for(const t of tt){if(a==='attach')connect(t,e,true);else if(a==='detach')disconnect(t,e);else if(a==='repair'){for(const x of findLinked(t,e))Object.assign(x,payload(e));}else for(const x of findLinked(t,e)){if(signature(x)!==signature(e))throw Error('Конфликт: '+t.label);x.disabled=true;}}},keys);notice('Готово');break;}
- case 'archive-entry':{const tt=getTargets().filter(t=>findLinked(t,e).length);if(!e.archived&&!confirm('Убрать запись в архив и отключить доступные связанные копии?'))return;await transact((s,ts)=>{if(!e.archived)for(const t of ts)for(const x of findLinked(t,e)){if(signature(x)!==signature(e))throw Error('Конфликт: '+t.label);x.disabled=true;}e.archived=!e.archived;},tt.map(t=>t.key));state.detail=null;break;}
- case 'quick-toggle':{if(e.archived)throw Error('Запись в архиве');const tt=getTargets().filter(t=>findLinked(t,e).length);if(!tt.length){state.detail=e.id;render();return;}const on=tt.some(t=>findLinked(t,e).some(x=>!x.disabled));await transact((s,ts)=>{for(const t of ts)connect(t,e,!on);},tt.map(t=>t.key));break;}
- case 'targets-all':case 'targets-none':{body.querySelectorAll('[data-target]').forEach(x=>x.checked=a==='targets-all');return;}
- case 'select-none':state.selected.clear();renderList();return;
- case 'select-all':{for(const e of filtered())state.selected.add(e.id);renderList();return;}
- case 'bulk':{if(!selectedEntries().length)throw Error('Выберите записи');body.innerHTML=`<div class="cv-tools">${btn('back','Назад','arrow-left')}<b>Выбрано: ${selectedEntries().length}</b></div><div class="cv-targets">${targetChecks(getTargets())}</div><div class="cv-actions">${btn('bulk-attach','Подключить / вкл.','link','primary')}${btn('bulk-disable','Выключить','eye-slash')}${btn('bulk-detach','Отсоединить','link-slash')}</div>`;return;}
- case 'bulk-attach':case 'bulk-disable':case 'bulk-detach':{const keys=chosen(),es=selectedEntries();if(!keys.length)throw Error('Выберите блоки');if(a==='bulk-detach'&&!confirm('Удалить связанные копии выбранных записей?'))return;await transact((s,ts)=>{for(const t of ts)for(const e of es){if(a==='bulk-attach')connect(t,e,true);else if(a==='bulk-detach')disconnect(t,e);else for(const x of findLinked(t,e)){if(signature(x)!==signature(e))throw Error('Конфликт: '+t.label);x.disabled=true;}}},keys);state.selected.clear();notice('Готово');break;}
- case 'file':{const f=await chooseFile('.json,application/json');if(!f)return;const data=JSON.parse(await f.text());const blocks=Array.isArray(data)?data:Array.isArray(data.context)?[data]:Array.isArray(data.global_blocks)?data.global_blocks:Array.isArray(data.sets)?data.sets.flatMap(s=>s.global_blocks||[]):[];state.fileRows=blocks.flatMap(b=>(Array.isArray(b.context)?b.context:[]).filter(isText).map(item=>({item,label:b.name||f.name})));if(!state.fileRows.length)throw Error('В JSON не найдены текстовые элементы context');scanRebuild();break;}
- case 'clear-file':state.fileRows=[];scanRebuild();break;
- case 'import-all':case 'import-none':{body.querySelectorAll('[data-import]').forEach(x=>{if(a==='import-none'||!x.closest('[data-search]').hidden)x.checked=a==='import-all';});importCount();return;}
- case 'import-copy':case 'import-link':case 'import-move':{const rows=[...body.querySelectorAll('[data-import]:checked')].map(x=>state.importRows[Number(x.dataset.import)]);if(!rows.length)throw Error('Выберите записи');const live=a!=='import-copy';if(live&&state.fileRows.length)throw Error('Файл можно только копировать');if(a==='import-move'&&!confirm('Перенести выбранные записи в архив и убрать их из исходных блоков?'))return;let duplicateSources=0;const keys=live?[...new Set(rows.map(r=>r.key))]:[];await transact((s,ts)=>{if(live)for(const r of rows){const t=ts.find(t=>t.key===r.key);const item=t.block.context[r.i];if(item!==r.item||!isText(item))throw Error('Контекст изменился. Откройте импорт заново.');if(managed(item))throw Error('Связанные записи редактируются в библиотеке');}if(a==='import-move'){for(const r of rows){const t=ts.find(t=>t.key===r.key);if(!s.entries.some(e=>e.archived&&signature(e)===signature(r.item)))s.entries.push(newEntry(r.item,{archived:true}));t.block.context=t.block.context.filter(x=>x!==r.item);}}else{const pairs=importRows(s,rows);if(a==='import-link')for(const {row,entry} of pairs){const t=ts.find(t=>t.key===row.key);if(findLinked(t,entry).length){duplicateSources++;continue;}row.item.cv_entry=entry.id;}}},keys);notice('Обработано: '+rows.length+(duplicateSources?' · дубли без новой связи: '+duplicateSources:''));state.fileRows=[];state.tab='library';state.archive=a==='import-move';state.cat='Все';state.folder='';state.q='';break;}
- case 'group-new':{const name=prompt('Название набора:');if(!name?.trim())return;const g={id:uid(),name:name.trim(),entries:selectedEntries().map(e=>e.id)};await transact(s=>s.groups.push(g));state.group=g.id;state.tab='groups';break;}
- case 'group-open':state.group=b.closest('[data-group]').dataset.group;break;
- case 'group-back':state.group=null;break;
- case 'group-save':{const g=s.groups.find(g=>g.id===state.group),name=body.querySelector('#cv-group-name').value.trim();if(!name)throw Error('Введите название');const ids=[...body.querySelectorAll('[data-member]:checked')].map(x=>x.dataset.member);await transact(()=>{g.name=name;g.entries=ids;});notice('Набор сохранён');break;}
- case 'group-apply':{const keys=chosen();if(!keys.length)throw Error('Выберите блоки');const g=s.groups.find(g=>g.id===state.group);if(!confirm('Применить сохранённый набор? Другие связанные записи будут выключены в выбранных блоках.'))return;await transact((s,ts)=>applyGroup(s,ts,g),keys);notice('Набор применён');break;}
- case 'group-delete':if(confirm('Удалить набор? Записи останутся в библиотеке.')){await transact(s=>{s.groups=s.groups.filter(g=>g.id!==state.group);});state.group=null;}break;
- case 'export':download(base(s),'sora-context-vault.json');return;
- case 'library-file':{const f=await chooseFile('.json,application/json');if(!f)return;const data=validate(JSON.parse(await f.text()));if(!confirm('Объединить импорт с текущей библиотекой? Совпадающие ID с разным содержимым будут пропущены.'))return;await transact(s=>{let skipped=0;for(const e of data.entries){if(!s.entries.some(x=>x.id===e.id))s.entries.push(e);else skipped++;}const conflicts=new Set(data.entries.filter(e=>s.entries.some(x=>x.id===e.id&&signature(x)!==signature(e))).map(e=>e.id));for(const g of data.groups)if(!s.groups.some(x=>x.id===g.id)&&!g.entries.some(id=>conflicts.has(id)))s.groups.push(g);notice(`Импорт завершён. Совпадающих ID: ${skipped}`);});break;}
- case 'undo':await undo();state.detail=null;break;
- default:return;
- }render();
- }catch(err){console.error('[CV]',err);notice(err.message||String(err),true);}}
-function init(){const c=ctx();store();const menu=document.querySelector('#extensionsMenu');if(menu&&!document.querySelector('#cv-menu')){const el=document.createElement('div');el.id='cv-menu';el.className='list-group-item flex-container flexGap5';el.innerHTML=`<div class="fa-solid fa-book-bookmark extensionsMenuExtensionButton"></div><span>Context Vault</span>`;el.onclick=()=>open();menu.append(el);const q=document.createElement('div');q.id='cv-quick-menu';q.className=el.className;q.innerHTML=`<div class="fa-solid fa-layer-group extensionsMenuExtensionButton"></div><span>Быстрые контексты</span>`;q.onclick=()=>open(true);menu.append(q);}const host=document.querySelector('#extensions_settings2,#extensions_settings');if(host&&!document.querySelector('#cv-settings')){const div=document.createElement('div');div.id='cv-settings';div.className='extension_container';div.innerHTML=`<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>Sora Context Vault</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div><div class="inline-drawer-content"><button type="button" class="menu_button">Открыть библиотеку</button><small>v0.3.2</small></div></div>`;div.querySelector('button').onclick=()=>open();host.append(div);}}
+function render(keepScroll=false) {
+    if (!ov) return;
+    const scroll = keepScroll ? body.scrollTop : 0;
+    comparisonReset();
+    foot.innerHTML = '';
+    ov.classList.toggle('cv-compact',!!store().compact);
+    $('#cv-undo').innerHTML = store().undo && !state.detail && !state.picker && !state.group ?
+        btn('undo','↶ Отменить','quiet') : '';
+    const nav = $('.cv-tabs');
+    nav.hidden = !!(state.picker || state.detail || state.quick || state.destination || state.group || state.preview);
+    nav.innerHTML = Object.entries(tabs).map(([key,title]) =>
+        btn('tab',title,'',`data-tab="${key}" aria-pressed="${key===state.tab}"`)).join('');
+    if (state.picker) renderPicker();
+    else if (state.detail) renderDetail();
+    else if (state.group) renderGroup();
+    else if (state.tab==='scan') renderScan();
+    else if (state.tab==='blocks') renderBlocks();
+    else if (state.tab==='more') renderMore();
+    else renderLibrary();
+    body.scrollTop = scroll;
+}
+
+function discardEdits() {
+    if (!state.detail || !$('#cv-text')) return true;
+    const e=state.detail;
+    const dirty = $('#cv-name').value!==e.name || $('#cv-text').value!==e.text.replace(/\r\n?/g,'\n') ||
+        $('#cv-category').value!==e.category || $('#cv-folder-edit').value!==e.folder ||
+        $('#cv-role').value!==e.role || $('#cv-avatar-file').files.length ||
+        $('#cv-avatar-url').value!==(e.avatar.startsWith('data:')?'':e.avatar);
+    return !dirty || confirm('Закрыть запись без сохранения правок?');
+}
+function back() {
+    if (!discardEdits()) return;
+    const scroll = state.picker?.scroll ?? state.scroll ?? 0;
+    if (state.picker) state.picker = null;
+    else if (state.destination) go('blocks');
+    else if (state.quick) go('library');
+    else {state.detail = null; state.preview = false; state.group = null;}
+    render();
+    body.scrollTop = scroll;
+}
+
+function blockCount(n) {
+    const ending = n%10===1 && n%100!==11 ? 'блоке' : 'блоках';
+    return `В ${n} ${ending}`;
+}
+function countsText(c, single=true) {
+    if (!c.on && !c.off && !c.conflict) return single ? 'Только в библиотеке' : 'Нет в блоке';
+    const total = c.on+c.off;
+    const enabled = c.on && `<span class="cv-on">${c.on}&nbsp;вкл.</span>`;
+    return [single && total && blockCount(total), enabled, c.off && `${c.off}&nbsp;выкл.`,
+        c.conflict && `<span class="cv-warn">Проверить ${c.conflict}</span>`].filter(Boolean).join(' · ');
+}
+function filtered() {
+    return store().entries.filter(e =>
+        !!e.archived === state.archive &&
+        (!state.quick || ['Персонажи','Формы'].includes(e.category)) &&
+        (!state.cat || state.cat === e.category) && (!state.folder || state.folder === e.folder) &&
+        includes(`${e.name} ${e.folder} ${e.text}`,state.q)
+    ).sort((a,b) => Number(state.recent.includes(b.id))-Number(state.recent.includes(a.id)) ||
+        Number(includes(b.name,state.q))-Number(includes(a.name,state.q)) || a.name.localeCompare(b.name,'ru'));
+}
+
+function renderLibrary() {
+    const restricted = state.quick || state.destination;
+    const entries = store().entries.filter(e=>!e.archived);
+    const folders = [...new Set(store().entries.map(e=>e.folder).filter(Boolean))].sort();
+    state.blocks = getTargets().map(indexBlock);
+    state.versions = variantIndex(libraryRecords());
+    state.found = null;
+    const first = !entries.length && !state.archive && !restricted;
+    const title = state.quick ? 'Быстрые контексты' : state.destination ? 'Добавить в блок' :
+        state.archive ? 'Архив' : state.bulk ? 'Выберите записи' : 'Мои внешности';
+    body.innerHTML = `<div class="cv-line">
+        ${restricted || state.archive ? btn('back-library','‹ Назад','quiet') : ''}
+        <h2>${title}</h2>
+        ${!restricted && !state.archive && !first ? btn('bulk-mode',state.bulk?'Готово':'Выбрать','quiet') : ''}
+        </div>
+        ${state.destination ? `<small>${esc(currentTarget()?.label)}</small>` : ''}
+        ${first ? `<div class="cv-welcome">
+            <b>Найдите внешности сразу во всех блоках</b>
+            <p>Доступно блоков: ${state.blocks.length}. Выберите нужные записи и сохраните их здесь. Оригиналы останутся на месте.</p>
+            ${btn('collect','Собрать из блоков','primary')}${btn('new','Создать вручную','quiet')}
+        </div>` : ''}
+        <div class="cv-line cv-sticky">${search('cv-search',state.archive?'Поиск в архиве':restricted?'Имя или текст':'Имя или текст',state.q)}
+        ${!first && !restricted ? btn('filters',state.cat||state.folder?'Фильтры •':'Фильтры',state.filters?'tint':'') : ''}</div>
+        ${state.filters ? `<div class="cv-line">
+          <select id="cv-cat" aria-label="Категория">${options([['','Все категории'],...categories.map(c=>[c,c])],state.cat)}</select>
+          <select id="cv-folder" aria-label="Папка">${options([['','Все папки'],...folders.map(f=>[f,f])],state.folder)}</select></div>` : ''}
+        ${!first && !state.archive && !restricted && !state.bulk ? `<div class="cv-line cv-shortcuts">${btn('collect','Собрать из блоков','quiet')}${btn('new','+ Создать','quiet')}</div>` : ''}
+        ${state.bulk ? `<div class="cv-line cv-shortcuts">${btn('select-all','Выбрать видимые','quiet')}${btn('select-none','Снять выбор','quiet')}</div>` : ''}
+        <div id="cv-list"></div>`;
+    renderLibraryList();
+}
+
+function renderLibraryList() {
+    const rows = filtered();
+    let found = '';
+    if (state.q.trim() && !state.archive && !state.destination && !state.quick && !state.bulk) {
+        state.found ??= collectCatalog(liveRows(),store().entries);
+        const matches = state.found.filter(g=>g.variants.some(v=>!v.saved && includes(v.item.name+' '+v.item.text,state.q)));
+        if (matches.length) {
+            found = `<div class="cv-line cv-result"><div class="cv-grow"><b>Найдено в блоках · ${matches.length}</b>
+              <small>Ещё не сохранены · ${matches.slice(0,3).map(nameOf).join(', ')}${matches.length>3?'…':''}</small></div>
+              ${btn('collect','Посмотреть','tint')}</div>`;
+        }
+    }
+    const html = rows.map(e=>{
+        const states = state.blocks.map(b=>locate(b,e));
+        const duplicate = differentVariants(state.versions,e).length;
+        const info = state.destination ? describe(states[state.blocks.findIndex(b=>b.target.key===state.target)]) :
+            e.archived ? 'В архиве' : countsText(summarize(states));
+        const label = `${avatar(e)}<span class="cv-grow"><b>${nameOf(e)}</b>
+            ${duplicate || e.folder || e.category!=='Персонажи' ? `<small class="cv-snippet">${esc([e.folder|| (e.category!=='Персонажи'?e.category:''),duplicate && e.role,duplicate && e.text.slice(0,120)].filter(Boolean).join(' · '))}</small>` : ''}
+            <small>${info}</small></span>`;
+        if (state.bulk) return `<label class="cv-row"><input type="checkbox" data-select="${esc(e.id)}" ${checked(state.selected.has(e.id))}>${label}</label>`;
+        return `<div class="cv-row" data-id="${esc(e.id)}">
+            <button class="cv-person" data-a="detail">${label}</button>
+            ${e.archived?btn('archive-entry','Вернуть'):btn('pick','В блоки','tint')}</div>`;
+    }).join('');
+    $('#cv-list').innerHTML = found + (html ? `<div class="cv-list">${html}</div>` :
+        found || (!state.q && !state.archive && !state.bulk && !store().entries.some(e=>!e.archived)) ? '' :
+        emptyView(state.archive&&!state.q?'Архив пуст':'Нет подходящих записей'));
+    if (state.bulk) libraryFooter();
+}
+function libraryFooter() {
+    const count = state.selected.size;
+    foot.innerHTML = `<div class="cv-line">
+        ${!state.quick && !state.destination ? btn('group-new','В набор','',disabled(!count)) : ''}
+        ${btn('bulk', (state.destination?'Добавить и включить':'Выбрать блоки')+' · '+count,'primary',disabled(!count))}
+    </div>`;
+}
+
+
+function scan() {
+    state.scanRows = state.file?.rows || liveRows().filter(r=>!state.source||r.key===state.source);
+    state.catalog = collectCatalog(state.scanRows,store().entries);
+    state.picked.clear();
+    state.expanded.clear();
+    state.scanIndex = variantIndex([...libraryRecords(),...state.scanRows.map(r=>({item:r.item,source:r.label}))]);
+}
+function hasVersions(g) {
+    return g.variants.length>1 || (g.hasSaved && g.variants.some(v=>!v.saved));
+}
+function visibleGroups() {
+    return state.catalog.filter(g=>
+        g.variants.some(v=>includes(v.item.name+' '+v.item.text,state.scanQuery)) &&
+        (state.scanFilter==='all' || (state.scanFilter==='new' ? g.variants.some(v=>!v.saved) : hasVersions(g))));
+}
+function renderScan() {
+    const ts = getTargets();
+    body.innerHTML = `<div class="cv-line"><h2>Собрать внешности</h2>
+        ${btn('source',state.file?'Файл JSON':state.source?'Один блок':'Все блоки · '+ts.length,'quiet')}</div>
+        <div id="cv-source-tools" ${state.source || state.file?'':'hidden'}>
+        ${state.file ? `<div class="cv-line"><b class="cv-grow">${esc(state.file.name)}</b>${btn('clear-file','К блокам')}</div>` :
+            `<select id="cv-source" aria-label="Где искать">${options([['','Все доступные блоки'],...ts.map(t=>[t.key,t.label])],state.source)}</select>
+            <div class="cv-line">${btn('refresh','Обновить список','quiet')}${btn('file','Открыть JSON','quiet')}</div>`}</div>
+        <small>Здесь все тексты, включая выключенные. Отметьте нужные внешности. Одинаковые копии собраны вместе.</small>
+        <div class="cv-sticky">${search('cv-scan-search','Найти по имени или тексту',state.scanQuery)}</div>
+        <div class="cv-line cv-shortcuts">
+          <select id="cv-scan-filter" aria-label="Показать записи">${options([['new','Новые'],['variants','Разные версии'],['all','Все записи']],state.scanFilter)}</select>
+          ${btn('simple','Все без различий','quiet')}
+        </div>
+        <div id="cv-results"></div>`;
+    renderResults();
+}
+function variantRow(v,i,j,versioned) {
+    const key = i+':'+j;
+    const names = [...new Set(v.rows.map(r=>r.label))];
+    return `<div class="cv-version">
+        <label class="cv-line">
+        ${v.saved ? '<span class="cv-on">✓</span>' : `<input type="checkbox" data-variant="${key}" ${checked(state.picked.has(key))}>`}
+        <span class="cv-grow"><b>${versioned?'Версия '+(j+1):nameOf(v.item)}</b>
+          <small>${v.saved?'В библиотеке · ':''}${v.sources.size===1?esc(names[0]):'В блоках: '+v.sources.size}${versioned?' · '+esc(v.item.role):''}</small>
+          <span class="cv-snippet">${esc(v.item.text.slice(0,180))}</span>
+        </span></label>
+        <details><summary>Текст и источники</summary>
+          <small>${esc(v.item.role)} · ${esc(names.join(', '))}</small>
+          <pre>${esc(v.item.text)}</pre>
+          ${versioned?variantPanel(v.item,state.scanIndex):''}
+        </details>
+    </div>`;
+}
+function renderResults() {
+    comparisonReset();
+    const visible = new Set(visibleGroups());
+    const list = state.catalog.map((g,i)=>{
+        if (!visible.has(g)) return '';
+        if (!hasVersions(g)) return variantRow(g.variants[0],i,0,false);
+        const count = g.variants.filter((v,j)=>state.picked.has(i+':'+j)).length;
+        const expanded = state.expanded.has(i);
+        return `<div class="cv-versions">
+            <div class="cv-line"><div class="cv-grow"><b>${nameOf(g)}</b>
+            <small class="cv-warn">${g.variants.length===1?'Отличается от сохранённой':'Версий: '+g.variants.length}<span data-picked-count>${count?' · выбрано '+count:''}</span></small>
+            </div>${btn('expand',expanded?'Свернуть':'Сравнить','tint',`data-i="${i}"`)}</div>
+            ${expanded?g.variants.map((v,j)=>variantRow(v,i,j,true)).join(''):''}</div>`;
+    }).join('');
+    $('#cv-results').innerHTML = list ? `<div class="cv-list">${list}</div>` :
+        emptyView(!state.scanRows.length?'Текстовых записей нет. Проверьте источник или откройте JSON.':
+            state.scanFilter==='new'?'Новых записей нет. Выберите «Все записи», чтобы увидеть сохранённые.':'Ничего не найдено');
+    scanFooter();
+}
+function scanFooter() {
+    const n = state.picked.size;
+    foot.innerHTML = `${n && !state.file ? `<label class="cv-line"><input type="checkbox" id="cv-link" ${checked(state.link)}>
+         <span>Обновлять оригиналы при правках в библиотеке</span></label>` : ''}
+        <div class="cv-line">${n?btn('clear','Снять','quiet'):''}
+        ${btn('save-scan','В библиотеку · '+n,'primary',disabled(!n))}</div>`;
+}
+
+async function saveScan() {
+    const variants = [...state.picked].map(k=>{
+        const [i,j] = k.split(':');
+        return state.catalog[i].variants[j];
+    });
+    if (!variants.length) return;
+    const link = state.link && !state.file;
+    const keys = link ? [...new Set(variants.flatMap(v=>v.rows.map(r=>r.key)))] : [];
+    const ids = await transact((s,ts)=>variants.map(v=>{
+        const e = importRows(s,[{item:{...v.item,type:'text'}}])[0].entry;
+        if (link) for (const r of v.rows) {
+            const t = ts.find(t=>t.key===r.key);
+            const x = t?.block.context[r.i];
+            if (x!==r.item || !isText(x) || signature(x)!==signature(v.item) || managed(x) || findLinked(t,e).length) {
+                throw Error('Источник изменён или содержит несколько копий. Сохраните без обновления оригиналов.');
+            }
+            x.cv_entry = e.id;
+        }
+        return e.id;
+    }),keys);
+    go('library');
+    state.recent = ids;
+    notice('Сохранено · '+ids.length);
+}
+
+function describe(s) {
+    if (!s) return 'Блок недоступен';
+    if (s.kind==='conflict') return `<span class="cv-warn">${s.reason}</span>`;
+    if (s.kind==='missing') return s.other?'<span class="cv-warn">Есть другая версия</span>':'Нет в блоке';
+    return (s.kind==='on'?'<span class="cv-on">Включено</span>':'Выключено') +
+        (s.linked?' · из библиотеки':' · своя копия')+(s.other?' · есть другая версия':'');
+}
+const modes = {enable:'Добавить и включить', disable:'Выключить', remove:'Убрать из блоков'};
+function pick(entries) {
+    if (!entries.length) throw Error('Выберите записи');
+    state.picker = {entries:clone(entries), mode:'enable', query:'', filter:'', keys:new Set(), scroll:body.scrollTop, replace:false};
+    render();
+}
+function renderPicker() {
+    const p = state.picker;
+    const ts = getTargets();
+    const solo = p.entries.length===1;
+    p.plans = new Map(ts.map(t=>[t.key,plan(indexBlock(t),p.entries,p.mode)]));
+    const header = solo ? nameOf(p.entries[0]) : 'Выбрано записей · '+p.entries.length;
+    body.innerHTML = `<div class="cv-line">${btn('back','‹ Назад','quiet')}<h2>${header}</h2></div>
+        ${solo?'':`<small>${p.entries.map(nameOf).join(', ')}</small>`}
+        ${state.quick ? '<b>В какие блоки добавить?</b>' : `<select id="cv-mode" aria-label="Действие">${options(Object.entries(modes),p.mode)}</select>`}
+        <div class="cv-line cv-sticky">${search('cv-target-search','Найти блок или набор',p.query)}
+        <select id="cv-status" aria-label="Статус">${options([['','Все '+ts.length],['missing','Нет'],['off','Выкл.'],['on','Вкл.'],['conflict','Проверить'],['picked','Выбранные']],p.filter)}</select></div>
+        <div class="cv-line cv-shortcuts">
+            ${btn('pick-visible','Выбрать видимые','quiet')}${btn('pick-none','Снять выбор','quiet')}
+        </div>
+        <div id="cv-targets"></div>`;
+    renderTargets();
+}
+function visiblePlans() {
+    const p = state.picker;
+    return [...p.plans.values()].filter(x=>includes(x.target.label,p.query) &&
+        (!p.filter || (p.filter==='picked' ? p.keys.has(x.target.key) : x.states.some(s=>s.kind===p.filter))))
+        .sort((a,b)=>Number(b.target.key===state.target)-Number(a.target.key===state.target));
+}
+function renderTargets() {
+    const p = state.picker;
+    const visible = visiblePlans();
+    const all = $('[data-a="pick-visible"]');
+    const count = visible.filter(x=>x.available || (p.replace && !x.conflict)).length;
+    all.textContent='Выбрать видимые · '+count;
+    all.disabled=!count;
+    const rows = visible.map(({target:t,states,available,conflict})=>{
+        const single = states.length===1;
+        const info = single ? describe(states[0]) : conflict ? 'Нужна проверка' :
+            countsText(summarize(states),false);
+        const hint = t.key===state.target?'Последний выбор · ':'';
+        const fix = single && states[0].repair ? btn('repair','Проверить','',`data-key="${esc(t.key)}"`) : '';
+        return `<div class="cv-line cv-target">
+            <label class="cv-row"><input type="checkbox" data-target="${esc(t.key)}" ${checked(p.keys.has(t.key))} ${disabled(!available && !(p.replace && !conflict))}>
+            <span class="cv-grow"><b>${esc(t.label)}</b><small>${hint}${info}</small></span></label>${fix}</div>`;
+    }).join('');
+    $('#cv-targets').innerHTML = rows?`<div class="cv-list">${rows}</div>`:
+        emptyView(p.plans.size?'Нет блоков с такими условиями':'Нет доступных блоков ExtBlocks');
+    pickerFooter();
+}
+function pickerFooter() {
+    const p = state.picker;
+    const selected = [...p.keys].map(k=>p.plans.get(k));
+    const extra = selected.some(x=>x.extraVersion);
+    const n = selected.length;
+    const independent = selected.some(x=>x.states.some(s=>s.linked===false));
+    const help = p.mode==='enable' ? (extra?'В блоке есть другая версия. Обе могут оказаться включены.':
+        independent?'Свои копии в выбранных блоках будут обновляться из библиотеки.':
+        'Отметьте один или несколько блоков. Остальные записи останутся как есть.') :
+        p.mode==='disable'?'Выключатся только связанные копии.':'Удалятся только связанные копии. Оригинал останется в библиотеке.';
+    foot.innerHTML = `${state.quick?`<label class="cv-line"><input type="checkbox" id="cv-replace" ${checked(p.replace)}>Выключить остальных связанных персонажей и формы</label>`:`<small class="${extra?'cv-warn':''}">${help}</small>`}
+        ${btn('apply',n?modes[p.mode]+' · '+n:'Выберите блоки',p.mode==='remove'?'danger':'primary',disabled(!n))}`;
+}
+
+
+async function applySelection(p) {
+    const keys = [...p.keys];
+    if (!keys.length) return;
+    const names = p.entries.map(variantName).filter(Boolean);
+    if (p.mode==='enable' && (keys.some(k=>p.plans.get(k).extraVersion) || new Set(names).size<names.length)
+        && !confirm('В одном блоке окажется несколько версий с одинаковым именем. Существующие версии останутся на месте. Продолжить?')) return;
+    if (p.mode==='remove' && !confirm('Удалить связанные копии из выбранных блоков ('+keys.length+')? Записи в библиотеке останутся.')) return;
+    if (p.replace && !confirm('Выключить остальных связанных персонажей и формы в выбранных блоках?')) return;
+    await transact((s,ts)=>{
+        if (p.entries.some(e=>!getEntry(e.id)||getEntry(e.id).archived||signature(getEntry(e.id))!==signature(e))) {
+            throw Error('Запись изменилась. Откройте список заново.');
+        }
+        place(ts,p.entries,p.mode,p.plans,p.replace);
+        if (p.replace) for (const t of ts) for (const x of t.block.context) {
+            const e = managed(x) && getEntry(x.cv_entry);
+            if (!e || !['Персонажи','Формы'].includes(e.category) || p.entries.some(a=>a.id===e.id)) continue;
+            if (signature(x)!==signature(e)) throw Error('Копия изменена в блоке '+t.label);
+            x.disabled = true;
+        }
+    },keys);
+    if (keys.length===1) {
+        store().lastTarget = state.target = keys[0];
+        save();
+    }
+    const scroll = p.scroll;
+    if (state.quick) {
+        close();
+        notice('Контексты включены');
+        return;
+    }
+    if (state.destination) go('blocks');
+    state.picker = null;
+    state.bulk = false;
+    state.selected.clear();
+    render();
+    body.scrollTop = scroll || 0;
+    notice(({enable:'Включено',disable:'Выключено',remove:'Убрано'})[p.mode]+' · блоков: '+keys.length);
+}
+
+function renderDetail() {
+    const e = state.detail;
+    const exists = !!getEntry(e.id);
+    const records = variantIndex([...libraryRecords(),...sourceRecords()]);
+    const linked = getTargets().filter(t=>findLinked(t,e).length).length;
+    body.innerHTML = `<div class="cv-line">${btn('back','‹ Назад','quiet')}<h2>${exists?'Редактирование':'Новая запись'}</h2></div>
+        <div class="cv-line">${avatar(e)}<label class="cv-grow">Название<input id="cv-name" value="${esc(e.name)}"></label></div>
+        <label>Текст контекста<textarea id="cv-text" rows="8" spellcheck="false"></textarea></label>
+        ${linked ? `<small>Изменения имени, текста и роли получат связанные блоки · ${linked}</small>`:''}
+        ${exists?variantPanel(e,records):''}
+        <div class="cv-line">
+          <label class="cv-grow">Категория<select id="cv-category">${options(categories.map(x=>[x,x]),e.category)}</select></label>
+          <label class="cv-grow">Папка<input id="cv-folder-edit" value="${esc(e.folder)}"></label>
+        </div>
+        <details><summary>Аватар и роль · ${esc(e.role)}</summary>
+            <label>Роль<select id="cv-role">${options([...new Set([...roles,e.role])].map(x=>[x,x]),e.role)}</select></label>
+            <label>Ссылка на аватар<input id="cv-avatar-url" value="${esc(e.avatar.startsWith('data:')?'':e.avatar)}" placeholder="https://…"></label>
+            <label>Или файл до 350 КБ<input id="cv-avatar-file" type="file" accept="image/png,image/jpeg,image/webp"></label>
+        </details>
+        ${exists?btn('archive-entry',e.archived?'Вернуть из архива':'Перенести в архив','quiet'):''}`;
+    $('#cv-text').value = e.text;
+    foot.innerHTML = `<div class="cv-line">${btn('copy','Копировать')}${btn('save-entry','Сохранить','primary')}</div>`;
+}
+async function saveEntry() {
+    const old = state.detail;
+    const e = getEntry(old.id);
+    const next = {...old,name:$('#cv-name').value,category:$('#cv-category').value,
+        folder:$('#cv-folder-edit').value.trim(),role:$('#cv-role').value,
+        text:$('#cv-text').value,avatar:await readAvatar(old)};
+    if (!next.name.trim()||!next.text.trim()) throw Error('Заполните название и текст');
+    if (old.text.replace(/\r\n?/g,'\n')===next.text) next.text = old.text;
+    const keys = getTargets().filter(t=>e&&findLinked(t,e).length).map(t=>t.key);
+    await transact((s,ts)=>{
+        if (!e) return s.entries.push(next);
+        if (signature(old)!==signature(e)) throw Error('Запись изменилась. Откройте её заново.');
+        updateEntryCopies(ts,e,next);
+        s.entries[s.entries.indexOf(e)] = next;
+    },keys);
+    if (!e) go('library');
+    state.detail = null;
+    state.recent = [next.id];
+    notice('Запись сохранена');
+}
+
+function renderBlocks() {
+    const ts = getTargets();
+    const t = currentTarget() || ts[0];
+    if (!t) {
+        body.innerHTML = emptyView('Нет доступных блоков. Откройте бота с ExtBlocks или добавьте глобальный блок.');
+        return;
+    }
+    const items = t.block.context.filter(isText);
+    const block = indexBlock(t);
+    if (state.preview) {
+        body.innerHTML = `<div class="cv-line">${btn('back','‹ Назад','quiet')}<h2>${esc(t.label)}</h2></div>
+            <small>Включённые текстовые записи в порядке блока</small>`+
+            (items.filter(x=>!x.disabled).map(x=>`<div><b>${nameOf(x)}</b> · ${esc(x.role||'user')}<pre>${esc(x.text)}</pre></div>`).join('')||emptyView('Нет включённых записей'));
+        return;
+    }
+    body.innerHTML = `<h2>Содержимое блока</h2>
+        <select id="cv-block" aria-label="Выбрать блок">${options(ts.map(x=>[x.key,x.label]),t.key)}</select>
+        <div class="cv-line">${btn('block-add','Из библиотеки','primary')}${btn('preview','Просмотр')}</div>
+        <small>Включено ${items.filter(x=>!x.disabled).length} из ${items.length} · ${esc(t.label)}</small>
+        <div class="cv-list">${items.map(x=>{
+            const e = managed(x) && getEntry(x.cv_entry);
+            const status = e ? locate(block,e) : null;
+            return `<div class="cv-row" data-id="${esc(e?.id)}"><div class="cv-grow"><b>${nameOf(x)}</b>
+                <small>${e?describe(status):x.disabled?'Выключено':'Включено'} · ${esc(x.role||'user')}</small></div>
+                ${e && !e.archived ? status.kind==='conflict'?btn('pick','Проверить'):btn('toggle',x.disabled?'Включить':'Выключить') :
+                    e?'Архив':btn('collect-one','Найти','quiet',`data-name="${esc(x.name)}"`)}</div>`;
+        }).join('') || emptyView('Нет текстовых записей')}</div>`;
+}
+function renderMore() {
+    const s = store();
+    body.innerHTML = `<div class="cv-line"><h2>Наборы</h2>${btn('group-new','+ Создать','quiet')}</div>
+        <div class="cv-list">${s.groups.map(g=>`<button class="cv-row" data-a="group-open" data-group="${esc(g.id)}"><b class="cv-grow">${nameOf(g)}</b>${g.entries.length} ›</button>`).join('')||emptyView('Сохраните несколько записей для одной ролевой.')}</div>
+        <h2>Библиотека</h2>
+        ${btn('archive','Архив · '+s.entries.filter(e=>e.archived).length)}
+        <label class="cv-line"><input type="checkbox" id="cv-compact" ${checked(s.compact)}>Компактный список</label>
+        <details><summary>Резервная копия</summary><small>Содержит записи и наборы. Блоки ExtBlocks сохраняются отдельно.</small>
+            ${btn('export','Скачать JSON')}${btn('library-file','Восстановить')}</details>
+        <details><summary>Как работают связи</summary>
+            <p>«Собрать» копирует текст в библиотеку. Без галочки обновления оригиналы останутся независимыми.</p>
+            <p>«В блоки» добавляет и включает запись. Если такой же текст с тем же именем и ролью уже есть, он получит связь. Правки из библиотеки попадут во все доступные связанные копии.</p>
+            <p>Включено и выключено здесь относятся к записям внутри блоков. Доступны глобальные наборы и блоки открытого бота.</p>
+            ${btn('reload','Перечитать блоки')}</details>`;
+}
+function renderGroup() {
+    const g = state.group;
+    const existing = store().groups.some(a=>a.id===g.id);
+    body.innerHTML = `<div class="cv-line">${btn('back','‹ Назад','quiet')}<h2>${existing?'Набор':'Новый набор'}</h2></div>
+        <label>Название<input id="cv-group-name" value="${esc(g.name)}"></label>
+        <div class="cv-list">${store().entries.filter(e=>!e.archived).map(e=>
+        `<label class="cv-row"><input type="checkbox" data-member="${esc(e.id)}" ${checked(g.entries.includes(e.id))}>
+         ${avatar(e)}<span class="cv-grow"><b>${nameOf(e)}</b><small class="cv-snippet">${esc(e.text.slice(0,100))}</small></span></label>`).join('')}</div>
+        ${existing?`<details><summary>Применить сохранённый набор</summary>
+            <small>Остальные связанные записи, включая стили, выключатся в выбранных блоках.</small>
+            ${getTargets().map(t=>`<label class="cv-row"><input type="checkbox" data-group-target="${esc(t.key)}">${esc(t.label)}</label>`).join('')}
+            ${btn('group-apply','Применить набор','tint')}</details>${btn('group-delete','Удалить набор','quiet')}`:''}`;
+    foot.innerHTML = btn('group-save','Сохранить набор','primary');
+}
+
+
+function input({target:x}) {
+    switch (x.id) {
+        case 'cv-search': state.q=x.value; renderLibraryList(); body.scrollTop=0; break;
+        case 'cv-scan-search': state.scanQuery=x.value; renderResults(); body.scrollTop=0; break;
+        case 'cv-target-search': state.picker.query=x.value; renderTargets(); body.scrollTop=0; break;
+    }
+}
+function change({target:x}) {
+    const p = state.picker;
+    const toggle = (set,key) => x.checked ? set.add(key) : set.delete(key);
+    if (x.hasAttribute('data-variant')) {
+        toggle(state.picked,x.dataset.variant);
+        const group = x.closest('.cv-versions');
+        if (group) {
+            const count=group.querySelectorAll('input:checked').length;
+            group.querySelector('[data-picked-count]').textContent=count?' · выбрано '+count:'';
+        }
+        scanFooter();
+    }
+    if (x.hasAttribute('data-select')) {
+        toggle(state.selected,x.dataset.select);
+        libraryFooter();
+    }
+    if (x.hasAttribute('data-target')) {
+        toggle(p.keys,x.dataset.target);
+        if (p.filter==='picked') renderTargets();
+        else pickerFooter();
+    }
+    switch (x.id) {
+        case 'cv-link': state.link=x.checked; break;
+        case 'cv-replace':
+            p.replace=x.checked;
+            if (!p.replace) for (const k of p.keys) if (!p.plans.get(k).available) p.keys.delete(k);
+            renderTargets();
+            break;
+        case 'cv-mode':
+            p.mode=x.value; p.keys.clear(); p.filter=''; render(); break;
+        case 'cv-status':
+            p.filter=x.value; body.scrollTop=0;
+            if (p.filter==='picked') p.query=$('#cv-target-search').value='';
+            renderTargets();
+            break;
+        case 'cv-cat': state.cat=x.value; renderLibraryList(); break;
+        case 'cv-folder': state.folder=x.value; renderLibraryList(); break;
+        case 'cv-scan-filter': state.scanFilter=x.value; renderResults(); break;
+        case 'cv-source': state.source=x.value; scan(); render(); break;
+        case 'cv-block':
+            store().lastTarget=state.target=x.value; save(); render(); break;
+        case 'cv-compact': store().compact=x.checked; save(); ov.classList.toggle('cv-compact',x.checked); break;
+    }
+}
+
+async function loadFile() {
+    const f = await chooseFile('.json,application/json');
+    if (!f) return;
+    const data = JSON.parse(await f.text());
+    const blocks = Array.isArray(data)?data:Array.isArray(data.context)?[data]:
+        Array.isArray(data.global_blocks)?data.global_blocks:Array.isArray(data.sets)?data.sets.flatMap(s=>s.global_blocks||[]):[];
+    const rows = blocks.flatMap((b,i)=>(Array.isArray(b.context)?b.context:[]).filter(isText)
+        .map(item=>({item,label:b.name||f.name,key:'file'+i})));
+    if (!rows.length) throw Error('В JSON не найдены текстовые элементы context');
+    state.file = {rows,name:f.name};
+    state.link = false;
+    state.scanQuery = '';
+    scan();
+}
+async function repair(key) {
+    const t = getTargets().find(t=>t.key===key);
+    const e = state.picker.entries[0];
+    if (!t || !locate(indexBlock(t),e).repair) throw Error('Проверьте записи в ExtBlocks');
+    const copy = findLinked(t,e)[0];
+    if (!confirm(`Блок «${t.label}»\n\nВ блоке · ${copy.name} (${copy.role})\n${copy.text.slice(0,300)}\n\nВ библиотеке · ${e.name} (${e.role})\n${e.text.slice(0,300)}\n\nЗаменить изменённую копию текстом из библиотеки?`)) return;
+    await transact(()=>Object.assign(copy,payload(e)),[key]);
+    notice('Копия обновлена');
+}
+
+async function click(ev) {
+    if (ev.target===ov) return close();
+    const b = ev.target.closest('[data-a]');
+    if (!b || state.busy) return;
+    $('.cv-notice').hidden=true;
+    const a = b.dataset.a, s = store(), p = state.picker;
+    const e = getEntry(b.closest('[data-id]')?.dataset.id || state.detail?.id);
+    const selected = attr=>[...body.querySelectorAll('['+attr+']:checked')].map(x=>x.getAttribute(attr));
+    try {
+        switch(a) {
+            case 'close': return close();
+            case 'back': return back();
+            case 'back-library': go(state.destination?'blocks':state.archive?'more':'library'); break;
+            case 'tab':
+                if (state.tab===b.dataset.tab && !state.archive && !state.bulk) return;
+                go(b.dataset.tab); break;
+            case 'filters': state.filters=!state.filters; break;
+            case 'bulk-mode': state.bulk=!state.bulk; state.selected.clear(); break;
+            case 'select-all': filtered().forEach(x=>state.selected.add(x.id)); return renderLibraryList();
+            case 'select-none': state.selected.clear(); return renderLibraryList();
+            case 'new': case 'detail':
+                state.scroll=body.scrollTop;
+                state.detail=e?clone(e):newEntry({name:'',role:'user',text:''});
+                break;
+            case 'save-entry': await saveEntry(); break;
+            case 'copy':
+                await navigator.clipboard.writeText($('#cv-text').value);
+                return notice('Скопировано');
+            case 'archive': go('library'); state.archive=true; break;
+            case 'archive-entry': {
+                if (!discardEdits()) return;
+                const tt = getTargets().filter(t=>findLinked(t,e).length);
+                if (!e.archived && !confirm('Перенести запись в архив и выключить связанные копии в доступных блоках?')) return;
+                await transact((s,ts)=>{
+                    if (!e.archived) for (const t of ts) for (const x of findLinked(t,e)) {
+                        if (signature(x)!==signature(e)) throw Error('Копия изменена в блоке '+t.label);
+                        x.disabled=true;
+                    }
+                    e.archived=!e.archived;
+                },tt.map(t=>t.key));
+                state.detail=null;
+                notice(e.archived?'Перенесено в архив':'Возвращено в библиотеку');
+                break;
+            }
+            case 'collect': case 'collect-one': {
+                const q = b.dataset.name ?? state.q;
+                go('scan');
+                state.scanQuery=q;
+                if (a==='collect-one') state.scanFilter='all';
+                const groups = visibleGroups();
+                if (q && groups.length===1) state.expanded.add(state.catalog.indexOf(groups[0]));
+                break;
+            }
+            case 'source': $('#cv-source-tools').hidden=!$('#cv-source-tools').hidden; return;
+            case 'file': await loadFile(); break;
+            case 'clear-file': state.file=null; state.source=''; state.scanQuery=''; scan(); break;
+            case 'refresh': scan(); notice('Список обновлён'); break;
+            case 'expand': {
+                const i = Number(b.dataset.i);
+                state.expanded.has(i)?state.expanded.delete(i):state.expanded.add(i);
+                return renderResults();
+            }
+            case 'simple': {
+                const before=state.picked.size;
+                for (const g of visibleGroups()) if (!hasVersions(g) && !g.variants[0].saved) {
+                    state.picked.add(state.catalog.indexOf(g)+':0');
+                }
+                if (before===state.picked.size) notice('Нет новых записей без различий');
+                else notice('Выбраны все новые тексты без разных версий');
+                return renderResults();
+            }
+            case 'clear': state.picked.clear(); return renderResults();
+            case 'save-scan': await saveScan(); break;
+            case 'pick': return pick([e]);
+            case 'bulk': {
+                const entries = selectedEntries();
+                if (!state.destination) return pick(entries);
+                const t = currentTarget();
+                if (!t || t.key!==state.destination) throw Error('Блок больше недоступен');
+                const preview = plan(state.blocks.find(b=>b.target.key===t.key),entries,'enable');
+                if (!preview.available) throw Error(preview.conflict?'Проверьте конфликтующие копии':'Записи уже включены');
+                return await applySelection({entries,mode:'enable',keys:new Set([t.key]),plans:new Map([[t.key,preview]])});
+            }
+            case 'pick-visible':
+                for (const x of visiblePlans()) if (x.available || (p.replace && !x.conflict)) p.keys.add(x.target.key);
+                return renderTargets();
+            case 'pick-none': p.keys.clear(); return renderTargets();
+            case 'apply': return await applySelection(p);
+            case 'repair': await repair(b.dataset.key); break;
+            case 'preview': state.scroll=body.scrollTop; state.preview=true; break;
+            case 'block-add': {
+                const key = $('#cv-block').value;
+                go('library');
+                state.bulk=true;
+                state.destination=state.target=key;
+                break;
+            }
+            case 'toggle': {
+                const key = $('#cv-block').value;
+                await transact((s,[t])=>{
+                    const status=locate(indexBlock(t),e);
+                    if (!status.linked) throw Error('Копия изменилась. Перечитайте блоки.');
+                    connect(t,e,status.kind==='off');
+                },[key]);
+                return render(true);
+            }
+            case 'group-new': case 'group-open':
+                state.scroll=body.scrollTop;
+                state.group=a==='group-new'?{id:uid(),name:'',entries:selectedEntries().map(e=>e.id)}:
+                    clone(s.groups.find(x=>x.id===b.dataset.group));
+                break;
+            case 'group-save': {
+                const group={id:state.group.id,name:$('#cv-group-name').value.trim(),entries:selected('data-member')};
+                if (!group.name) throw Error('Введите название');
+                await transact(s=>{
+                    const i=s.groups.findIndex(g=>g.id===group.id);
+                    if (i<0) s.groups.push(group);
+                    else s.groups[i]=group;
+                });
+                go('more'); notice('Набор сохранён'); break;
+            }
+            case 'group-apply': {
+                const keys=selected('data-group-target');
+                if (!keys.length) throw Error('Выберите блоки');
+                const g=s.groups.find(x=>x.id===state.group.id);
+                if (!g.entries.some(id=>getEntry(id)&&!getEntry(id).archived)) throw Error('В наборе нет активных записей');
+                if (!confirm('Применить сохранённый набор? Остальные связанные записи в выбранных блоках выключатся.')) return;
+                await transact((s,ts)=>applyGroup(s,ts,g),keys);
+                notice('Набор применён'); break;
+            }
+            case 'group-delete':
+                if (!confirm('Удалить набор? Записи останутся в библиотеке.')) return;
+                await transact(s=>{s.groups=s.groups.filter(g=>g.id!==state.group.id);});
+                state.group=null;
+                break;
+            case 'reload': go('blocks'); break;
+            case 'undo':
+                await undo();
+                if (s.undo) return;
+                go('library'); notice('Последнее изменение отменено'); break;
+
+            case 'export':download(base(s),'sora-context-vault.json');return;
+            case 'library-file':{const f=await chooseFile('.json,application/json');if(!f)return;const data=validate(JSON.parse(await f.text()));if(!confirm('Объединить импорт с текущей библиотекой? Совпадающие ID с разным содержимым будут пропущены.'))return;await transact(s=>{let skipped=0;for(const e of data.entries){if(!s.entries.some(x=>x.id===e.id))s.entries.push(e);else skipped++;}const conflicts=new Set(data.entries.filter(e=>s.entries.some(x=>x.id===e.id&&signature(x)!==signature(e))).map(e=>e.id));for(const g of data.groups)if(!s.groups.some(x=>x.id===g.id)&&!g.entries.some(id=>conflicts.has(id)))s.groups.push(g);notice(`Импорт завершён. Совпадающих ID: ${skipped}`);});break;}
+            default: return;
+        }
+        render();
+    } catch (err) {
+        console.error('[CV]',err);
+        notice(err.message||String(err),true);
+    }
+}
+function init(){const c=ctx();store();const menu=document.querySelector('#extensionsMenu');if(menu&&!document.querySelector('#cv-menu')){const el=document.createElement('div');el.id='cv-menu';el.className='list-group-item flex-container flexGap5';el.innerHTML=`<div class="fa-solid fa-book-bookmark extensionsMenuExtensionButton"></div><span>Context Vault</span>`;el.onclick=()=>open();menu.append(el);const q=document.createElement('div');q.id='cv-quick-menu';q.className=el.className;q.innerHTML=`<div class="fa-solid fa-layer-group extensionsMenuExtensionButton"></div><span>Быстрые контексты</span>`;q.onclick=()=>open(true);menu.append(q);}const host=document.querySelector('#extensions_settings2,#extensions_settings');if(host&&!document.querySelector('#cv-settings')){const div=document.createElement('div');div.id='cv-settings';div.className='extension_container';div.innerHTML=`<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>Sora Context Vault</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div><div class="inline-drawer-content"><button type="button" class="menu_button">Открыть библиотеку</button><small>v0.4.0</small></div></div>`;div.querySelector('button').onclick=()=>open();host.append(div);}}
 const c=ctx();window.SoraContextVault={open:()=>open(),quick:()=>open(true)};if(c.eventSource&&c.event_types?.APP_READY)c.eventSource.on(c.event_types.APP_READY,init);if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
