@@ -113,3 +113,18 @@ export function textDiff(a,b){
  if(q)both(A.slice(A.length-q).join(''));
  return {before,after,coarse};
 }
+
+/** Group scan results by name, with exact payload variants and original rows intact. */
+export function collectCatalog(rows,entries){
+ const groups=new Map(), saved=new Map();
+ for(const e of entries){if(e.archived)continue;const key=variantName(e);if(!saved.has(key))saved.set(key,new Set());saved.get(key).add(signature(e));}
+ for(const row of rows){
+  if(!isText(row.item))continue;
+  const key=variantName(row.item)||'\u0000'+signature(row.item);
+  if(!groups.has(key))groups.set(key,{key,name:payload(row.item).name,variants:new Map()});
+  const g=groups.get(key),sig=signature(row.item);
+  if(!g.variants.has(sig))g.variants.set(sig,{item:payload(row.item),rows:[],sources:new Set(),saved:!!saved.get(variantName(row.item))?.has(sig)});
+  const v=g.variants.get(sig);v.rows.push(row);v.sources.add(row.key||row.label);
+ }
+ return [...groups.values()].map(g=>({...g,variants:[...g.variants.values()].sort((a,b)=>b.sources.size-a.sources.size),hasSaved:!!saved.get(g.key)?.size})).sort((a,b)=>a.name.localeCompare(b.name,'ru',{sensitivity:'base'}));
+}
