@@ -1,20 +1,30 @@
 /* Keep the vault readable over both light and dark Tavern themes. */
 #cv-overlay {
-    --ink: #f4f6fc;
-    --dim: #b4c3d5;
-    --blue: #a8d6ff;
-    --line: #354458;
-    --panel: #141e2b;
-    --field: #202d3e;
-    --tint: #294561;
+    /* Use the active SillyTavern theme; opaque surfaces keep text legible over wallpapers. */
+    --ink: var(--SmartThemeBodyColor, #e7e7e7);
+    --dim: color-mix(in srgb, var(--ink) 72%, var(--panel));
+    --cv-accent: var(--SmartThemeQuoteColor, var(--SmartThemeEmColor, var(--ink)));
+    --cv-theme-surface: var(--SmartThemeBlurTintColor, var(--SmartThemeChatTintColor, #242424));
+    --panel: #242424;
+    --panel: rgb(from var(--cv-theme-surface) r g b / 1);
+    --field: color-mix(in srgb, var(--panel) 93%, var(--ink));
+    --line: color-mix(in srgb, var(--panel) 73%, var(--ink));
+    --tint: color-mix(in srgb, var(--panel) 80%, var(--cv-accent));
+    --cv-selected: color-mix(in srgb, var(--panel) 82%, var(--cv-accent));
+    --cv-accent-ink: color-mix(in srgb, var(--cv-accent) 60%, var(--ink));
+    --cv-primary: color-mix(in srgb, var(--panel) 66%, var(--cv-accent));
+    --cv-muted: color-mix(in srgb, var(--panel) 95%, var(--ink));
+    --cv-danger: color-mix(in srgb, var(--panel) 76%, #d85959);
+    --cv-success: color-mix(in srgb, var(--ink) 70%, #269367);
+    --cv-warning: color-mix(in srgb, var(--ink) 70%, #d49530);
     --pad: clamp(14px, 3vw, 26px);
     position: fixed;
     inset: 0;
     z-index: 30000;
     display: grid;
     place-items: center;
-    background: #050b14b3;
-    color-scheme: dark;
+    background: rgba(0,0,0,.55);
+    color-scheme: normal;
     color: var(--ink);
     font: 15px/1.45 system-ui, sans-serif;
     text-align: left;
@@ -45,16 +55,16 @@
 #cv-overlay .cv-header {
     padding: 10px var(--pad);
     gap: 4px;
-    background: #182434;
+    background: var(--cv-muted);
 }
 #cv-overlay .cv-brand {margin-right: auto; font-size: 17px; font-weight: 650; letter-spacing: -.4px; gap: 9px;}
-#cv-overlay svg {width: 24px; fill: none; stroke: var(--blue); stroke-width: 1.7; stroke-linejoin: round;}
+#cv-overlay svg {width: 24px; fill: none; stroke: var(--cv-accent-ink); stroke-width: 1.7; stroke-linejoin: round;}
 #cv-overlay .cv-tabs {
     display: grid;
     grid-template-columns: 1.35fr 1fr .9fr .7fr;
     padding-inline: var(--pad);
     border-bottom: 1px solid var(--line);
-    background: #182434;
+    background: var(--cv-muted);
 }
 #cv-overlay .cv-body {
     display: flex;
@@ -64,7 +74,7 @@
     padding: 18px var(--pad) 26px;
     overflow: auto;
     overscroll-behavior: contain;
-    scrollbar-color: #49617a transparent;
+    scrollbar-color: var(--line) transparent;
     scrollbar-width: thin;
 }
 #cv-overlay .cv-body > * {flex-shrink: 0;}
@@ -73,7 +83,7 @@
     border-top: 1px solid var(--line);
     display: grid;
     gap: 10px;
-    background: #182434;
+    background: var(--cv-muted);
     max-height: 42%;
     overflow: auto;
 }
@@ -118,10 +128,10 @@
     background: var(--field);
 }
 #cv-overlay .cv-line > .cv-btn {flex-shrink: 0;}
-#cv-overlay .cv-btn.quiet {border: 0; padding-inline: 3px; color: var(--blue); background: transparent;}
-#cv-overlay .cv-btn.tint {color: #c4e4ff; border-color: transparent; background: var(--tint);}
-#cv-overlay .cv-btn.primary {color: #0b263f; border-color: transparent; background: var(--blue);}
-#cv-overlay .cv-btn.danger {background: #ffbcb5; color: #36121e;}
+#cv-overlay .cv-btn.quiet {border: 0; padding-inline: 3px; color: var(--cv-accent-ink); background: transparent;}
+#cv-overlay .cv-btn.tint {color: var(--cv-accent-ink); border-color: transparent; background: var(--tint);}
+#cv-overlay .cv-btn.primary {color: var(--ink); border-color: var(--cv-accent-ink); background: var(--cv-primary);}
+#cv-overlay .cv-btn.danger {background: var(--cv-danger); color: var(--ink);}
 #cv-overlay .cv-btn.cv-close {
     background: none; border: 0; font-size: 27px; font-weight: 400; padding: 0; width: 42px; margin-right: -9px;
 }
@@ -134,9 +144,9 @@
     padding: 4px 0;
     color: var(--dim);
 }
-#cv-overlay .cv-tabs [aria-pressed=true] {color: var(--blue); border-color: currentColor;}
+#cv-overlay .cv-tabs [aria-pressed=true] {color: var(--cv-accent-ink); border-color: currentColor;}
 #cv-overlay button:disabled {opacity: .55; cursor: default;}
-#cv-overlay :focus-visible {outline: 2px solid var(--blue); outline-offset: 1px;}
+#cv-overlay :focus-visible {outline: 2px solid var(--cv-accent-ink); outline-offset: 1px;}
 #cv-overlay label {font-size: 14px;}
 #cv-overlay input:not([type=checkbox]), #cv-overlay textarea, #cv-overlay select {
     display: block;
@@ -145,21 +155,22 @@
     color: var(--ink);
     font-size: 16px;
     line-height: 1.4;
-    border: 1px solid #3c5066;
+    border: 1px solid var(--line);
     border-radius: 11px;
     min-height: 44px;
     padding: 10px 12px;
-    accent-color: var(--blue);
+    accent-color: var(--cv-accent);
 }
 #cv-overlay select {appearance: auto; font-size: 14px; text-overflow: ellipsis; cursor: pointer;}
+#cv-overlay select option {background: var(--panel); color: var(--ink);}
 #cv-overlay label > :is(input:not([type=checkbox]),textarea,select) {margin-top: 5px;}
-#cv-overlay input::placeholder {color: #afbed1; opacity: 1; font-size: 14px;}
+#cv-overlay input::placeholder {color: var(--dim); opacity: 1; font-size: 14px;}
 #cv-overlay input[type=checkbox] {
     appearance: auto;
     flex: 0 0 21px;
     width: 21px;
     height: 21px;
-    accent-color: var(--blue);
+    accent-color: var(--cv-accent);
     cursor: pointer;
     filter: none;
     transform: none;
@@ -169,7 +180,7 @@
 #cv-overlay .cv-list {border-block: 1px solid var(--line);}
 #cv-overlay .cv-list > * + *, #cv-overlay .cv-versions > * + * {border-top: 1px solid var(--line);}
 #cv-overlay .cv-row {padding: 13px 3px; width: 100%; min-height: 58px;}
-#cv-overlay .cv-row:has(input:checked), #cv-overlay .cv-version:has(input:checked) {background: #21384e;}
+#cv-overlay .cv-row:has(input:checked), #cv-overlay .cv-version:has(input:checked) {background: var(--cv-selected);}
 #cv-overlay .cv-target {gap: 0;}
 #cv-overlay .cv-person {flex: 1; min-height: 46px;}
 #cv-overlay .cv-avatar {
@@ -180,22 +191,22 @@
     height: 46px;
     border-radius: 50%;
     object-fit: cover;
-    background: #2a4765;
-    color: #c0e1ff;
+    background: var(--tint);
+    color: var(--cv-accent-ink);
     font: 600 20px/1 system-ui, sans-serif;
 }
-#cv-overlay .cv-row:nth-child(3n+2) .cv-initial {color: #feced2; background: #573747;}
-#cv-overlay .cv-row:nth-child(3n) .cv-initial {color: #bbf2df; background: #254a4b;}
+#cv-overlay .cv-row:nth-child(3n+2) .cv-initial {color: var(--cv-accent-ink); background: var(--tint);}
+#cv-overlay .cv-row:nth-child(3n) .cv-initial {color: var(--cv-accent-ink); background: var(--tint);}
 #cv-overlay.cv-compact .cv-row {min-height: 46px; padding-block: 6px;}
 #cv-overlay.cv-compact .cv-avatar {width: 34px; height: 34px; font-size: 16px;}
-#cv-overlay .cv-on {color: #8fe1c3;}
-#cv-overlay .cv-warn {color: #ffd298;}
+#cv-overlay .cv-on {color: var(--cv-success);}
+#cv-overlay .cv-warn {color: var(--cv-warning);}
 #cv-overlay .cv-empty {padding: 26px 12px; color: var(--dim); text-align: center;}
 #cv-overlay .cv-result, #cv-overlay .cv-welcome {
     border-radius: 15px;
     margin-bottom: 10px;
     padding: 16px;
-    background: #203248;
+    background: var(--field);
 }
 #cv-overlay .cv-welcome b {font-size: 18px;}
 #cv-overlay .cv-welcome .cv-btn {display: block; width: 100%;}
@@ -208,15 +219,15 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
     font-size: 14px;
-    color: #cbd7e6;
+    color: var(--dim);
     margin-top: 3px;
 }
 #cv-overlay details {width: 100%;}
 #cv-overlay details > * + * {display: block; margin-top: 9px;}
 #cv-overlay details > .cv-row {display: flex;}
-#cv-overlay summary {font-size: 15px; font-weight: 600; color: var(--blue); padding: 10px 0;}
+#cv-overlay summary {font-size: 15px; font-weight: 600; color: var(--cv-accent-ink); padding: 10px 0;}
 #cv-overlay pre {
-    background: #101822;
+    background: var(--field);
     color: var(--ink);
     padding: 13px;
     border-radius: 10px;
@@ -229,18 +240,18 @@
 }
 #cv-overlay .cv-compare-grid {display: grid; gap: 8px;}
 #cv-overlay .cv-compare-pair {margin-top: 16px;}
-#cv-overlay mark {background: #694255; color: white;}
-#cv-overlay .cv-diff-other mark {background: #215c56;}
+#cv-overlay mark {background: var(--cv-danger); color: var(--ink);}
+#cv-overlay .cv-diff-other mark {background: var(--cv-selected);}
 #cv-overlay .cv-header:has(.cv-notice:not([hidden])) .cv-brand {display: none;}
 #cv-overlay .cv-notice {
     margin-right: auto;
-    color: #9ae4cb;
+    color: var(--cv-success);
     font-weight: 600;
     font-size: 13px;
     max-height: 22dvh;
     overflow: auto;
 }
-#cv-overlay .cv-notice.error {color: #ffb9bc;}
+#cv-overlay .cv-notice.error {color: var(--ink); border-inline-start: 2px solid #d85959; padding-inline-start: 6px;}
 #cv-overlay #cv-undo {flex: none;}
 #cv-overlay .cv-sticky {
     position: sticky;
@@ -253,8 +264,8 @@
 #cv-overlay .cv-body {scroll-padding-top: 60px;}
 @media (hover:hover) {
     #cv-overlay button:enabled:hover {filter: brightness(1.15);}
-    #cv-overlay .cv-person:hover, #cv-overlay summary:hover {color: var(--blue);}
-    #cv-overlay .cv-row:hover {background: #ffffff06;}
+    #cv-overlay .cv-person:hover, #cv-overlay summary:hover {color: var(--cv-accent-ink);}
+    #cv-overlay .cv-row:hover:not(:has(input:checked)) {background: var(--cv-muted);}
 }
 @media (min-width: 660px) {
     #cv-overlay .cv-compare-grid {grid-template-columns: 1fr 1fr;}
