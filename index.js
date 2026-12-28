@@ -1,4 +1,4 @@
-import {KEY,EB,clone,uid,empty,categories,roles,isText,targets,payload,signature,managed,newEntry,findLinked,importRows,updateEntryCopies,connect,applyGroup,validate,variantName,variantIndex,differentVariants,differenceReasons,textDiff,collectCatalog} from './src/core.js';
+import {KEY,EB,clone,uid,empty,categories,roles,isText,targets,payload,signature,managed,newEntry,findLinked,importRows,updateEntryCopies,connect,applyGroup,validate,variantName,variantIndex,differentVariants,differenceReasons,textDiff,collectCatalog,copyBlockRows} from './src/core.js';
 const ctx=()=>SillyTavern.getContext();
 const store=()=>{const c=ctx();return c.extensionSettings[KEY]??=(empty());};
 const save=()=>ctx().saveSettingsDebounced();
@@ -45,7 +45,8 @@ function go(tab) {
     resetLibrary();
     Object.assign(state,{catalog:[],scanIndex:null,scanRows:[],found:null,blocks:[],versions:null});
     Object.assign(state,{tab, detail:null, group:null, picker:null, preview:false,
-        scanQuery:'', scanFilter:'new', source:'', file:null, link:false, expanded:new Set(), picked:new Set()});
+        scanQuery:'', scanFilter:'new', source:'', file:null, link:false, expanded:new Set(), picked:new Set(),
+        blockCopy:false, blockPicked:new Map(), blockDestination:'', blockRows:[]});
     if (tab==='scan') scan();
 }
 function open(quick=false) {
@@ -542,7 +543,9 @@ function renderBlocks() {
         body.innerHTML = emptyView('Нет доступных блоков. Откройте бота с ExtBlocks или добавьте глобальный блок.');
         return;
     }
+    if (state.target!==t.key) {state.target=t.key;state.blockPicked.clear();state.blockDestination='';}
     const items = t.block.context.filter(isText);
+    state.blockRows=t.block.context.map((item,i)=>({item,i,snapshot:JSON.stringify(item)})).filter(r=>isText(r.item));
     const block = indexBlock(t);
     if (state.preview) {
         body.innerHTML = `<div class="cv-line">${btn('back','‹ Назад','quiet')}<h2>${esc(t.label)}</h2></div>
@@ -550,18 +553,48 @@ function renderBlocks() {
             (items.filter(x=>!x.disabled).map(x=>`<div><b>${nameOf(x)}</b> · ${esc(x.role||'user')}<pre>${esc(x.text)}</pre></div>`).join('')||emptyView('Нет включённых записей'));
         return;
     }
-    body.innerHTML = `<h2>Содержимое блока</h2>
+    body.innerHTML = `<div class="cv-line"><h2>Содержимое блока</h2>${btn('block-copy-mode',state.blockCopy?'Отмена':'Выбрать','quiet',disabled(!items.length&&!state.blockCopy))}</div>
         <select id="cv-block" aria-label="Выбрать блок">${options(ts.map(x=>[x.key,x.label]),t.key)}</select>
-        <div class="cv-line">${btn('block-add','Из библиотеки','primary')}${btn('preview','Просмотр')}</div>
+        ${state.blockCopy ? `<div class="cv-line cv-shortcuts">${btn('block-select-all','Выбрать все','quiet')}${btn('block-select-none','Снять выбор','quiet')}</div>` : `<div class="cv-line">${btn('block-add','Из библиотеки','primary')}${btn('preview','Просмотр')}</div>`}
         <small>Включено ${items.filter(x=>!x.disabled).length} из ${items.length} · ${esc(t.label)}</small>
-        <div class="cv-list">${items.map(x=>{
+        <div class="cv-list">${state.blockRows.map(({item:x,i,snapshot})=>{
             const e = managed(x) && getEntry(x.cv_entry);
+            if (state.blockCopy) return `<label class="cv-row"><input type="checkbox" data-block-row="${i}" ${checked(state.blockPicked.get(i)===snapshot)}><span class="cv-grow"><b>${nameOf(x)}</b><small>${x.disabled?'Выключено':'Включено'} · ${esc(x.role||'user')}</small></span></label>`;
             const status = e ? locate(block,e) : null;
             return `<div class="cv-row" data-id="${esc(e?.id)}"><div class="cv-grow"><b>${nameOf(x)}</b>
                 <small>${e?describe(status):x.disabled?'Выключено':'Включено'} · ${esc(x.role||'user')}</small></div>
                 ${e && !e.archived ? status.kind==='conflict'?btn('pick','Проверить'):btn('toggle',x.disabled?'Включить':'Выключить') :
                     e?'Архив':btn('collect-one','Найти','quiet',`data-name="${esc(x.name)}"`)}</div>`;
         }).join('') || emptyView('Нет текстовых записей')}</div>`;
+    if (state.blockCopy) blockCopyFooter();
+}
+function blockCopyFooter() {
+    const count=state.blockPicked.size;
+    const ts=getTargets().filter(t=>t.key!==state.target);
+    if (!ts.some(t=>t.key===state.blockDestination)) state.blockDestination='';
+    foot.innerHTML=`<small>Выбрано: ${count} · Исходный блок не изменится.</small>
+        <select id="cv-copy-destination" aria-label="Куда скопировать" ${disabled(!ts.length)}>${options([['',ts.length?'Выберите другой блок':'Других блоков нет'],...ts.map(t=>[t.key,t.label])],state.blockDestination)}</select>
+        ${btn('block-copy-apply','Перенести · '+count,'primary',disabled(!count||!state.blockDestination))}`;
+}
+async function applyBlockCopy() {
+    const sourceKey=state.target, destKey=state.blockDestination;
+    const picked=new Map(state.blockPicked);
+    if (!picked.size || !destKey) return;
+    const ts=getTargets();
+    const preview=copyBlockRows(ts.find(t=>t.key===sourceKey),ts.find(t=>t.key===destKey),picked);
+    if (!preview.additions.length) return notice('Все выбранные записи уже есть в этом блоке');
+    let result;
+    await transact((s,[dest])=>{
+        result=copyBlockRows(getTargets().find(t=>t.key===sourceKey),dest,picked);
+        dest.block.context.push(...result.additions);
+    },[destKey]);
+    state.blockCopy=false;
+    state.blockPicked.clear();
+    state.blockDestination='';
+    store().lastTarget=state.target=destKey;
+    save();
+    render();
+    notice('Перенесено: '+result.additions.length+(result.skipped?' · Уже были: '+result.skipped:''));
 }
 function renderMore() {
     const s = store();
@@ -617,6 +650,13 @@ function change({target:x}) {
         toggle(state.selected,x.dataset.select);
         libraryFooter();
     }
+    if (x.hasAttribute('data-block-row')) {
+        const i=Number(x.dataset.blockRow);
+        const row=state.blockRows.find(r=>r.i===i);
+        if (row && x.checked) state.blockPicked.set(i,row.snapshot);
+        else state.blockPicked.delete(i);
+        blockCopyFooter();
+    }
     if (x.hasAttribute('data-target')) {
         toggle(p.keys,x.dataset.target);
         if (p.filter==='picked') renderTargets();
@@ -641,7 +681,9 @@ function change({target:x}) {
         case 'cv-scan-filter': state.scanFilter=x.value; renderResults(); break;
         case 'cv-source': state.source=x.value; scan(); render(); break;
         case 'cv-block':
+            state.blockPicked.clear(); state.blockDestination='';
             store().lastTarget=state.target=x.value; save(); render(); break;
+        case 'cv-copy-destination': state.blockDestination=x.value; blockCopyFooter(); break;
         case 'cv-compact': store().compact=x.checked; save(); ov.classList.toggle('cv-compact',x.checked); break;
     }
 }
@@ -759,6 +801,13 @@ async function click(ev) {
             case 'pick-none': p.keys.clear(); return renderTargets();
             case 'apply': return await applySelection(p);
             case 'repair': await repair(b.dataset.key); break;
+            case 'block-copy-mode':
+                state.blockCopy=!state.blockCopy; state.blockPicked.clear(); state.blockDestination=''; return render(true);
+            case 'block-select-all':
+                state.blockPicked=new Map(state.blockRows.map(r=>[r.i,r.snapshot])); return render(true);
+            case 'block-select-none':
+                state.blockPicked.clear(); return render(true);
+            case 'block-copy-apply': return await applyBlockCopy();
             case 'preview': state.scroll=body.scrollTop; state.preview=true; break;
             case 'block-add': {
                 const key = $('#cv-block').value;
@@ -821,5 +870,5 @@ async function click(ev) {
         notice(err.message||String(err),true);
     }
 }
-function init(){const c=ctx();store();const menu=document.querySelector('#extensionsMenu');if(menu&&!document.querySelector('#cv-menu')){const el=document.createElement('div');el.id='cv-menu';el.className='list-group-item flex-container flexGap5';el.innerHTML=`<div class="fa-solid fa-book-bookmark extensionsMenuExtensionButton"></div><span>Context Vault</span>`;el.onclick=()=>open();menu.append(el);const q=document.createElement('div');q.id='cv-quick-menu';q.className=el.className;q.innerHTML=`<div class="fa-solid fa-layer-group extensionsMenuExtensionButton"></div><span>Быстрые контексты</span>`;q.onclick=()=>open(true);menu.append(q);}const host=document.querySelector('#extensions_settings2,#extensions_settings');if(host&&!document.querySelector('#cv-settings')){const div=document.createElement('div');div.id='cv-settings';div.className='extension_container';div.innerHTML=`<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>Sora Context Vault</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div><div class="inline-drawer-content"><button type="button" class="menu_button">Открыть библиотеку</button><small>v0.4.0</small></div></div>`;div.querySelector('button').onclick=()=>open();host.append(div);}}
+function init(){const c=ctx();store();const menu=document.querySelector('#extensionsMenu');if(menu&&!document.querySelector('#cv-menu')){const el=document.createElement('div');el.id='cv-menu';el.className='list-group-item flex-container flexGap5';el.innerHTML=`<div class="fa-solid fa-book-bookmark extensionsMenuExtensionButton"></div><span>Context Vault</span>`;el.onclick=()=>open();menu.append(el);const q=document.createElement('div');q.id='cv-quick-menu';q.className=el.className;q.innerHTML=`<div class="fa-solid fa-layer-group extensionsMenuExtensionButton"></div><span>Быстрые контексты</span>`;q.onclick=()=>open(true);menu.append(q);}const host=document.querySelector('#extensions_settings2,#extensions_settings');if(host&&!document.querySelector('#cv-settings')){const div=document.createElement('div');div.id='cv-settings';div.className='extension_container';div.innerHTML=`<div class="inline-drawer"><div class="inline-drawer-toggle inline-drawer-header"><b>Sora Context Vault</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div><div class="inline-drawer-content"><button type="button" class="menu_button">Открыть библиотеку</button><small>v0.4.1</small></div></div>`;div.querySelector('button').onclick=()=>open();host.append(div);}}
 const c=ctx();window.SoraContextVault={open:()=>open(),quick:()=>open(true)};if(c.eventSource&&c.event_types?.APP_READY)c.eventSource.on(c.event_types.APP_READY,init);if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();

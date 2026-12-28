@@ -128,3 +128,22 @@ export function collectCatalog(rows,entries){
  }
  return [...groups.values()].map(g=>({...g,variants:[...g.variants.values()].sort((a,b)=>b.sources.size-a.sources.size),hasSaved:!!saved.get(g.key)?.size})).sort((a,b)=>a.name.localeCompare(b.name,'ru',{sensitivity:'base'}));
 }
+
+/** Build independent copies without changing either block. Exact duplicates are skipped. */
+export function copyBlockRows(source,destination,picked) {
+  if (!source || !destination || source.key===destination.key) throw Error('Выберите другой блок');
+  const seen=new Set(destination.block.context.filter(isText).map(signature));
+  const additions=[];let skipped=0;
+  for(const [i,snapshot] of [...picked].sort((a,b)=>a[0]-b[0])){
+    const row=source.block.context[i];
+    if(!isText(row)||JSON.stringify(row)!==snapshot)throw Error('Исходный блок изменился. Выберите записи заново.');
+    const sig=signature(row);
+    if(seen.has(sig)){skipped++;continue;}
+    const item=clone(row);
+    item.id=uid();
+    delete item.cv_entry;
+    additions.push(item);
+    seen.add(sig);
+  }
+  return {additions,skipped};
+}
